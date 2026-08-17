@@ -1,0 +1,19 @@
+[Unit]
+Description=VectorCore SMF
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/opt/vectorcore/bin/smf -c /opt/vectorcore/etc/smf.yaml
+Restart=on-failure
+RestartSec=5s
+User=root
+Group=root
+LimitNOFILE=1048576
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

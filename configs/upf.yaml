@@ -1,0 +1,44 @@
+upf:
+  node_id: "upf-1"
+  state_dir: "/var/lib/vectorcore-upf"
+
+# PFCP server (Stage A Phase 3, internal/upf/pfcpserver).
+pfcp:
+  listen: "0.0.0.0:8805"
+  # Node ID / F-SEID / F-TEID address advertised to the SMF. Also the
+  # S5/S8-U GTP-U address once the XDP/eBPF dataplane exists (Phase 4).
+  node_ip: "127.0.0.2"
+
+# XDP/eBPF dataplane (Stage A Phase 4, internal/dataplane/bpf + ebpf/xdp_upf_gtpu.c).
+dataplane:
+  # Real interface names — set to your S5/S8-U and SGi NICs. May be equal
+  # for a single-NIC deployment.
+  s5u_ifname: "eth0"
+  sgi_ifname: "eth1"
+  # xdp-generic works in VM/sandboxed environments; xdp-native attaches in
+  # the NIC driver's XDP path where the driver supports it.
+  driver_mode: "xdp-generic"
+  # "punt" (XDP_PASS to the normal kernel stack) or "drop" for an uplink
+  # G-PDU whose TEID has no installed rule.
+  unknown_teid: "punt"
+  map_max_entries: 65536
+  # Set to false to run the PFCP control plane without a working
+  # dataplane — some environments cannot load BPF programs at all (this
+  # project's own dev sandbox is one — see
+  # docs/compliance/phase4-xdp-ebpf-dataplane.md); PFCP sessions still
+  # establish, they just have no fast path behind them.
+  attach_on_start: true
+  cleanup_on_exit: true
+  qos:
+    enabled: false
+    dscp: 0
+
+logging:
+  level: "info"
+  file: "/var/log/vectorcore/upf/upf.log"
+api:
+  listen: "0.0.0.0:8081"
+metrics:
+  listen: "0.0.0.0:9091"
+shutdown:
+  timeout_seconds: 5

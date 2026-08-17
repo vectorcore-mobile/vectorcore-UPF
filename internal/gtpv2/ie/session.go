@@ -1,0 +1,480 @@
+// session.go implements the GTPv2-C Information Elements needed for the
+// S5/S8-C session lifecycle (Create/Modify/Delete Session), per TS 29.274
+// Rel-15 §8. See docs/compliance/phase2-s5s8c-session-lifecycle.md for the
+// full spec-review constant inventory with quoted extracts.
+package ie
+
+import (
+	"encoding/binary"
+	"fmt"
+	"net/netip"
+)
+
+// IE type values per TS 29.274 Rel-15 §8.1 Table 8.1-1. Each constant's
+// clause citation is in docs/compliance/phase2-s5s8c-session-lifecycle.md.
+const (
+	TypeIMSI           uint8 = 1
+	TypeCause          uint8 = 2
+	TypeAPN            uint8 = 71
+	TypeAMBR           uint8 = 72
+	TypeEBI            uint8 = 73
+	TypeMEI            uint8 = 75
+	TypeMSISDN         uint8 = 76
+	TypeIndication     uint8 = 77
+	TypePCO            uint8 = 78
+	TypePAA            uint8 = 79
+	TypeBearerQoS      uint8 = 80
+	TypeRATType        uint8 = 82
+	TypeServingNetwork uint8 = 83
+	TypeULI            uint8 = 86
+	TypeFTEID          uint8 = 87
+	TypeBearerContext  uint8 = 93
+	TypeChargingID     uint8 = 94
+	TypeChargingChars  uint8 = 95
+	TypePDNType        uint8 = 99
+	TypeUETimeZone     uint8 = 114
+	TypeAPNRestriction uint8 = 127
+	TypeSelectionMode  uint8 = 128
+)
+
+// Cause values per TS 29.274 Rel-15 §8.4 Table 8.4-1. Only the values this
+// phase uses are defined; see the compliance doc for the full extracted
+// table.
+const (
+	CauseRequestAccepted              uint8 = 16
+	CauseContextNotFound              uint8 = 64
+	CauseMandatoryIEIncorrect         uint8 = 69
+	CauseMandatoryIEMissing           uint8 = 70
+	CauseSystemFailure                uint8 = 72
+	CauseMissingOrUnknownAPN          uint8 = 78
+	CausePreferredPDNTypeNotSupported uint8 = 83
+	CauseAllDynamicAddressesOccupied  uint8 = 84
+	CauseRequestRejected              uint8 = 94
+)
+
+// PDN Type values per TS 29.274 Rel-15 §8.34 Table 8.34-1 / Table 8.14-1.
+const (
+	PDNTypeIPv4   uint8 = 1
+	PDNTypeIPv6   uint8 = 2
+	PDNTypeIPv4v6 uint8 = 3
+	PDNTypeNonIP  uint8 = 4
+)
+
+// F-TEID Interface Type values per TS 29.274 Rel-15 §8.22 (bullet list).
+// Only the S5/S8 values this phase uses are defined.
+const (
+	IFTypeS5S8USGW uint8 = 4
+	IFTypeS5S8UPGW uint8 = 5
+	IFTypeS5S8CSGW uint8 = 6
+	IFTypeS5S8CPGW uint8 = 7
+)
+
+// FindAll returns all IEs with the given type.
+func FindAll(ies []*IE, typ uint8) []*IE {
+	var out []*IE
+	for _, i := range ies {
+		if i.Type == typ {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
+// ── Constructors ────────────────────────────────────────────────────────
+
+func NewIMSI(imsi string) *IE { return &IE{Type: TypeIMSI, Value: encodeTBCD(imsi)} }
+
+func NewMSISDN(msisdn string) *IE { return &IE{Type: TypeMSISDN, Value: encodeE164(msisdn)} }
+
+func NewMEI(mei string) *IE { return &IE{Type: TypeMEI, Value: encodeTBCD(mei)} }
+
+// NewCause creates a Cause IE per TS 29.274 Rel-15 §8.4 Figure 8.4-1: octet
+// 5 = cause value, octet 6 bit0(LSB)=CS, bit1=BCE, bit2=PCE. offendingIE
+// nil produces the 6-octet (n=2) form; non-nil produces the 10-octet
+// (n=6) form.
+func NewCause(cause, pce, bce, cs uint8, offendingIE *IE) *IE {
+	flags := (cs & 1) | ((bce & 1) << 1) | ((pce & 1) << 2)
+	v := []byte{cause, flags}
+	if offendingIE != nil {
+		v = append(v, offendingIE.Type, 0, 0, offendingIE.Instance&0x0F)
+	}
+	return &IE{Type: TypeCause, Value: v}
+}
+
+func NewAPN(apn string) *IE { return &IE{Type: TypeAPN, Value: encodeAPN(apn)} }
+
+// NewPDNType creates a PDN Type IE per TS 29.274 Rel-15 §8.34 Figure
+// 8.34-1: octet 5 bits 3-2-1 = PDN Type value, bits 8-4 spare.
+func NewPDNType(pdnType uint8) *IE { return &IE{Type: TypePDNType, Value: []byte{pdnType & 0x07}} }
+
+func NewEBI(ebi uint8) *IE { return &IE{Type: TypeEBI, Value: []byte{ebi & 0x0F}} }
+
+// NewFTEID creates an F-TEID IE per TS 29.274 Rel-15 §8.22.
+//
+// Wire layout: Value[0] = V4(bit8=0x80)|V6(bit7=0x40)|InterfaceType(bits6-1);
+// Value[1-4] = TEID (big-endian); Value[5-8] = IPv4 (present only when V4=1).
+func NewFTEID(instance, ifType uint8, teid uint32, v4 netip.Addr) *IE {
+	flags := ifType & 0x3F
+	if v4.IsValid() {
+		flags |= 0x80
+	}
+	v := make([]byte, 5)
+	v[0] = flags
+	binary.BigEndian.PutUint32(v[1:5], teid)
+	if v4.IsValid() {
+		ip4 := v4.As4()
+		v = append(v, ip4[:]...)
+	}
+	return &IE{Type: TypeFTEID, Instance: instance, Value: v}
+}
+
+// NewPAA creates a PAA IE for IPv4 per TS 29.274 Rel-15 §8.14 Figure
+// 8.14-1 / Table 8.14-1.
+func NewPAA(pdnType uint8, v4 netip.Addr) *IE {
+	v := []byte{pdnType & 0x07}
+	if pdnType == PDNTypeIPv4 && v4.IsValid() {
+		ip4 := v4.As4()
+		v = append(v, ip4[:]...)
+	}
+	return &IE{Type: TypePAA, Value: v}
+}
+
+// NewAMBR creates an AMBR IE per TS 29.274 Rel-15 §8.7 Figure 8.7-1:
+// octets 5-8 = uplink (big-endian kbps), octets 9-12 = downlink.
+func NewAMBR(uplinkKbps, downlinkKbps uint32) *IE {
+	v := make([]byte, 8)
+	binary.BigEndian.PutUint32(v[0:4], uplinkKbps)
+	binary.BigEndian.PutUint32(v[4:8], downlinkKbps)
+	return &IE{Type: TypeAMBR, Value: v}
+}
+
+// NewBearerQoS creates a Bearer QoS IE per TS 29.274 Rel-15 §8.15 Figure
+// 8.15-1. Octet 5: bit7(0x40)=PCI, bits6-3(0x3C)=PL, bit1(0x01)=PVI, per
+// the spec's bit numbering (bit8=MSB..bit1=LSB): "Bit 1 - PVI", "Bits 3 to
+// 6 - PL", "Bit 7 - PCI". Octet 6 = QCI. Octets 7-26: MBR-UL, MBR-DL,
+// GBR-UL, GBR-DL, each a 5-octet (40-bit) big-endian kbps value.
+func NewBearerQoS(pci, pl, pvi, qci uint8, mbrUL, mbrDL, gbrUL, gbrDL uint64) *IE {
+	v := make([]byte, 22)
+	v[0] = ((pci & 1) << 6) | ((pl & 0x0F) << 2) | (pvi & 1)
+	v[1] = qci
+	putUint40(v[2:7], mbrUL)
+	putUint40(v[7:12], mbrDL)
+	putUint40(v[12:17], gbrUL)
+	putUint40(v[17:22], gbrDL)
+	return &IE{Type: TypeBearerQoS, Value: v}
+}
+
+// NewBearerContext creates a grouped Bearer Context IE per TS 29.274
+// Rel-15 §8.28 Table 8.28-1 (IE Type = 93).
+func NewBearerContext(instance uint8, children ...*IE) *IE {
+	var body []byte
+	for _, child := range children {
+		body = append(body, child.Marshal()...)
+	}
+	return &IE{Type: TypeBearerContext, Instance: instance, Value: body}
+}
+
+// NewChargingID creates a Charging Id IE per TS 29.274 Rel-15 §8.29 Figure
+// 8.29-1: octets 5-8 = 32-bit charging ID value, big-endian.
+func NewChargingID(id uint32) *IE {
+	v := make([]byte, 4)
+	binary.BigEndian.PutUint32(v, id)
+	return &IE{Type: TypeChargingID, Value: v}
+}
+
+// NewSelectionMode creates a Selection Mode IE per TS 29.274 Rel-15 §8.58
+// Figure 8.58-1 / Table 8.58-1: 2-bit value in octet 5 bits 2-1.
+func NewSelectionMode(mode uint8) *IE {
+	return &IE{Type: TypeSelectionMode, Value: []byte{mode & 0x03}}
+}
+
+func NewRATType(ratType uint8) *IE { return &IE{Type: TypeRATType, Value: []byte{ratType}} }
+
+// NewAPNRestriction creates an APN Restriction IE per TS 29.274 Rel-15
+// §8.57 Figure 8.57-1: octet 5 = the full Restriction Type value (0-4 per
+// Table 8.57-1), no bit masking.
+func NewAPNRestriction(value uint8) *IE { return &IE{Type: TypeAPNRestriction, Value: []byte{value}} }
+
+// ── Decoders ────────────────────────────────────────────────────────────
+
+func (i *IE) IMSIValue() (string, error) {
+	if i.Type != TypeIMSI {
+		return "", fmt.Errorf("IE type %d is not IMSI", i.Type)
+	}
+	return decodeTBCD(i.Value), nil
+}
+
+func (i *IE) MSISDNValue() (string, error) {
+	if i.Type != TypeMSISDN {
+		return "", fmt.Errorf("IE type %d is not MSISDN", i.Type)
+	}
+	return decodeE164(i.Value), nil
+}
+
+func (i *IE) MEIValue() (string, error) {
+	if i.Type != TypeMEI {
+		return "", fmt.Errorf("IE type %d is not MEI", i.Type)
+	}
+	return decodeTBCD(i.Value), nil
+}
+
+func (i *IE) CauseValue() (uint8, error) {
+	if i.Type != TypeCause {
+		return 0, fmt.Errorf("IE type %d is not Cause", i.Type)
+	}
+	if len(i.Value) < 1 {
+		return 0, fmt.Errorf("Cause IE too short")
+	}
+	return i.Value[0], nil
+}
+
+func (i *IE) APNValue() (string, error) {
+	if i.Type != TypeAPN {
+		return "", fmt.Errorf("IE type %d is not APN", i.Type)
+	}
+	return decodeAPN(i.Value), nil
+}
+
+func (i *IE) PDNTypeValue() (uint8, error) {
+	if i.Type != TypePDNType {
+		return 0, fmt.Errorf("IE type %d is not PDN Type", i.Type)
+	}
+	if len(i.Value) < 1 {
+		return 0, fmt.Errorf("PDN Type IE too short")
+	}
+	return i.Value[0] & 0x07, nil
+}
+
+func (i *IE) EBIValue() (uint8, error) {
+	if i.Type != TypeEBI {
+		return 0, fmt.Errorf("IE type %d is not EBI", i.Type)
+	}
+	if len(i.Value) < 1 {
+		return 0, fmt.Errorf("EBI IE too short")
+	}
+	return i.Value[0] & 0x0F, nil
+}
+
+// FTEID decodes an F-TEID IE per TS 29.274 Rel-15 §8.22.
+type FTEID struct {
+	IntfType uint8
+	TEID     uint32
+	IPv4     netip.Addr
+}
+
+func (i *IE) FTEIDValue() (FTEID, error) {
+	if i.Type != TypeFTEID {
+		return FTEID{}, fmt.Errorf("IE type %d is not F-TEID", i.Type)
+	}
+	if len(i.Value) < 5 {
+		return FTEID{}, fmt.Errorf("F-TEID IE too short: %d bytes", len(i.Value))
+	}
+	flags := i.Value[0]
+	f := FTEID{IntfType: flags & 0x3F, TEID: binary.BigEndian.Uint32(i.Value[1:5])}
+	if flags&0x80 != 0 {
+		if len(i.Value) < 9 {
+			return FTEID{}, fmt.Errorf("F-TEID IE with V4=1 too short: %d value bytes (need 9)", len(i.Value))
+		}
+		f.IPv4 = netip.AddrFrom4([4]byte(i.Value[5:9]))
+	}
+	return f, nil
+}
+
+// PAA decodes the PAA IE.
+type PAA struct {
+	PDNType uint8
+	IPv4    netip.Addr
+}
+
+func (i *IE) PAAValue() (PAA, error) {
+	if i.Type != TypePAA {
+		return PAA{}, fmt.Errorf("IE type %d is not PAA", i.Type)
+	}
+	if len(i.Value) < 1 {
+		return PAA{}, fmt.Errorf("PAA IE too short")
+	}
+	p := PAA{PDNType: i.Value[0] & 0x07}
+	if p.PDNType == PDNTypeIPv4 {
+		if len(i.Value) < 5 {
+			return PAA{}, fmt.Errorf("PAA IE with IPv4 PDN type too short: %d value bytes (need 5)", len(i.Value))
+		}
+		p.IPv4 = netip.AddrFrom4([4]byte(i.Value[1:5]))
+	}
+	return p, nil
+}
+
+// BearerQoS decodes the Bearer QoS IE per TS 29.274 Rel-15 §8.15.
+type BearerQoS struct {
+	PCI, PVI     uint8 // 0 or 1
+	PL           uint8 // 4-bit priority level
+	QCI          uint8
+	MBRUL, MBRDL uint64
+	GBRUL, GBRDL uint64
+}
+
+func (i *IE) BearerQoSValue() (BearerQoS, error) {
+	if i.Type != TypeBearerQoS {
+		return BearerQoS{}, fmt.Errorf("IE type %d is not Bearer QoS", i.Type)
+	}
+	if len(i.Value) < 22 {
+		return BearerQoS{}, fmt.Errorf("Bearer QoS IE too short: %d bytes (need 22)", len(i.Value))
+	}
+	q := BearerQoS{
+		PCI: (i.Value[0] >> 6) & 1,
+		PL:  (i.Value[0] >> 2) & 0x0F,
+		PVI: i.Value[0] & 1,
+		QCI: i.Value[1],
+	}
+	q.MBRUL = getUint40(i.Value[2:7])
+	q.MBRDL = getUint40(i.Value[7:12])
+	q.GBRUL = getUint40(i.Value[12:17])
+	q.GBRDL = getUint40(i.Value[17:22])
+	return q, nil
+}
+
+func (i *IE) AMBRValue() (uplinkKbps, downlinkKbps uint32, err error) {
+	if i.Type != TypeAMBR {
+		return 0, 0, fmt.Errorf("IE type %d is not AMBR", i.Type)
+	}
+	if len(i.Value) < 8 {
+		return 0, 0, fmt.Errorf("AMBR IE too short: %d bytes (need 8)", len(i.Value))
+	}
+	return binary.BigEndian.Uint32(i.Value[0:4]), binary.BigEndian.Uint32(i.Value[4:8]), nil
+}
+
+func (i *IE) ChargingIDValue() (uint32, error) {
+	if i.Type != TypeChargingID {
+		return 0, fmt.Errorf("IE type %d is not Charging ID", i.Type)
+	}
+	if len(i.Value) < 4 {
+		return 0, fmt.Errorf("Charging ID IE too short")
+	}
+	return binary.BigEndian.Uint32(i.Value[0:4]), nil
+}
+
+func (i *IE) SelectionModeValue() (uint8, error) {
+	if i.Type != TypeSelectionMode {
+		return 0, fmt.Errorf("IE type %d is not Selection Mode", i.Type)
+	}
+	if len(i.Value) < 1 {
+		return 0, fmt.Errorf("Selection Mode IE too short")
+	}
+	return i.Value[0] & 0x03, nil
+}
+
+func (i *IE) RATTypeValue() (uint8, error) {
+	if i.Type != TypeRATType {
+		return 0, fmt.Errorf("IE type %d is not RAT Type", i.Type)
+	}
+	if len(i.Value) < 1 {
+		return 0, fmt.Errorf("RAT Type IE too short")
+	}
+	return i.Value[0], nil
+}
+
+// ChildIEs parses a grouped IE's value into child IEs (e.g. Bearer Context).
+func (i *IE) ChildIEs() ([]*IE, error) {
+	return ParseIEs(i.Value)
+}
+
+// ── Encoding helpers ───────────────────────────────────────────────────
+//
+// TBCD/E.164/APN-label encoding is a fixed, well-known 3GPP encoding
+// (TS 23.003 §9.1 for APN; TBCD digit packing is used identically across
+// every 3GPP spec, including this one's own IMSI/MSISDN/MEI IE
+// definitions). Structurally reused from vectorcore-sgw's already
+// spec-verified internal/gtpv2/ie encodeTBCD/encodeAPN implementation
+// (same algorithm, independently re-typed here rather than copy-pasted,
+// per the same reasoning Phase 1 applied to the recovery-counter
+// persistence pattern: reusing a proven encoding of a spec requirement
+// that has no numeric constant of its own to mis-cite).
+
+func encodeTBCD(digits string) []byte {
+	out := make([]byte, (len(digits)+1)/2)
+	for i, c := range digits {
+		d := byte(c - '0')
+		if i%2 == 0 {
+			out[i/2] = d
+		} else {
+			out[i/2] |= d << 4
+		}
+	}
+	if len(digits)%2 != 0 {
+		out[len(out)-1] |= 0xF0
+	}
+	return out
+}
+
+func decodeTBCD(b []byte) string {
+	out := make([]byte, 0, len(b)*2)
+	for _, v := range b {
+		lo := v & 0x0F
+		hi := (v >> 4) & 0x0F
+		out = append(out, '0'+lo)
+		if hi != 0x0F {
+			out = append(out, '0'+hi)
+		}
+	}
+	return string(out)
+}
+
+func encodeE164(num string) []byte {
+	if len(num) > 0 && num[0] == '+' {
+		num = num[1:]
+	}
+	return encodeTBCD(num)
+}
+
+func decodeE164(b []byte) string {
+	return decodeTBCD(b)
+}
+
+func encodeAPN(apn string) []byte {
+	if apn == "" {
+		return []byte{0}
+	}
+	var out []byte
+	start := 0
+	for i := 0; i <= len(apn); i++ {
+		if i == len(apn) || apn[i] == '.' {
+			label := apn[start:i]
+			out = append(out, byte(len(label)))
+			out = append(out, []byte(label)...)
+			start = i + 1
+		}
+	}
+	return out
+}
+
+func decodeAPN(b []byte) string {
+	if len(b) == 0 {
+		return ""
+	}
+	var out []byte
+	i := 0
+	for i < len(b) {
+		n := int(b[i])
+		i++
+		if i+n > len(b) {
+			break
+		}
+		if len(out) > 0 {
+			out = append(out, '.')
+		}
+		out = append(out, b[i:i+n]...)
+		i += n
+	}
+	return string(out)
+}
+
+func putUint40(b []byte, v uint64) {
+	b[0] = byte(v >> 32)
+	b[1] = byte(v >> 24)
+	b[2] = byte(v >> 16)
+	b[3] = byte(v >> 8)
+	b[4] = byte(v)
+}
+
+func getUint40(b []byte) uint64 {
+	return uint64(b[0])<<32 | uint64(b[1])<<24 | uint64(b[2])<<16 | uint64(b[3])<<8 | uint64(b[4])
+}

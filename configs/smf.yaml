@@ -1,0 +1,62 @@
+# Stable identity advertised by this SMF instance.
+smf:
+  node_id: "smf-1"
+  plmn:
+    # Keep MCC/MNC quoted so leading zeroes are preserved.
+    mcc: "311"
+    mnc: "435"
+  # Directory for persisted runtime state (recovery counter, session/lease store).
+  state_dir: "/var/lib/vectorcore-upf"
+  # Control-plane IP advertised in Sender F-TEID IEs on the GTPv2-C S5/S8-C
+  # access front-end (TS 29.274 §8.22) — the PGW S5/S8-C F-TEID (instance
+  # 1) in the Create Session Response.
+  control_plane_ip: "127.0.0.1"
+
+# GTPv2-C S5/S8-C access front-end (the role TS 29.274 calls PGW-C toward
+# an LTE SGW). Stage A Phase 1 (wire layer: Echo), Phase 2 (session
+# lifecycle: Create/Modify/Delete Session), and Phase 3 (PFCP-backed
+# dataplane provisioning) all live here.
+gtpc:
+  s5c:
+    listen: "0.0.0.0:2123"
+    timers:
+      # T3-RESPONSE retransmission interval for an unanswered request, in seconds.
+      t3_response_seconds: 3
+      # Maximum retransmission count before a request is considered failed.
+      n3_requests: 5
+
+# APN profiles. Per CLAUDE.md rule C2, the SMF (unlike the APN-agnostic
+# SGW) owns this configuration. A Create Session Request for an APN not
+# listed here is rejected with Cause "Missing or unknown APN" (78).
+apns:
+  - name: "internet"
+    ipv4_pool: "10.45.0.0/16"
+
+# PFCP client toward the UPF (Stage A Phase 3, internal/smf/pfcpclient /
+# internal/smf/dataplane.PFCPProvisioner). See CLAUDE.md rule C21.
+pfcp:
+  listen: "0.0.0.0:8805"
+  upf_addr: "127.0.0.2:8805"
+  timers:
+    # T1 retransmission interval for an unanswered PFCP request, in seconds.
+    t1_response_seconds: 3
+    # Maximum retransmission count before a PFCP request is considered failed.
+    n1_requests: 5
+  heartbeat:
+    interval_seconds: 10
+
+qos:
+  outer_marking:
+    gtpc:
+      enabled: false
+      dscp: 0
+
+logging:
+  level: "info"
+  file: "/var/log/vectorcore/upf/smf.log"
+api:
+  listen: "0.0.0.0:8080"
+metrics:
+  listen: "0.0.0.0:9090"
+shutdown:
+  timeout_seconds: 5

@@ -1,0 +1,239 @@
+// Package pfcpclient implements the SMF's PFCP client-side role per TS
+// 29.244 Rel-15: Association Setup on startup, periodic Heartbeat, and
+// PDR+FAR-only Session Establishment/Deletion driven by the S5/S8-C
+// session lifecycle (internal/smf/s5c). Session Modification is
+// implemented at the wire layer (internal/pfcp/message) and exercised by
+// internal/upf/pfcpserver's tests, but this phase's own session lifecycle
+// never needs to call it — see docs/compliance/phase3-pfcp-layer.md.
+package pfcpclient
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/netip"
+	"sync/atomic"
+	"time"
+
+	"vectorcore-upf/internal/pfcp/ie"
+	"vectorcore-upf/internal/pfcp/message"
+	"vectorcore-upf/internal/pfcp/transport"
+)
+
+// ntpEpochOffset is the number of seconds between the NTP epoch
+// (1900-01-01 00:00:00 UTC) and the Unix epoch (1970-01-01 00:00:00 UTC),
+// per TS 29.244 Rel-15 §8.2.65's reference to IETF RFC 5905 clause 6.
+const ntpEpochOffset = 2208988800
+
+// Client is the SMF's PFCP client toward the UPF.
+type Client struct {
+	conn      *transport.Conn
+	log       *slog.Logger
+	localIP   netip.Addr
+	upfAddr   *net.UDPAddr
+	startTime uint32 // NTP seconds, per TS 29.244 §8.2.65
+
+	associated atomic.Bool
+}
+
+// New creates a PFCP client bound to listen and targeting the UPF at
+// upfAddr.
+func New(listen string, t1Seconds, n1 int, localIP netip.Addr, upfAddrStr string, log *slog.Logger) (*Client, error) {
+	conn, err := transport.Listen(listen, t1Seconds, n1, log)
+	if err != nil {
+		return nil, fmt.Errorf("pfcpclient: listen: %w", err)
+	}
+	upfAddr, err := net.ResolveUDPAddr("udp4", upfAddrStr)
+	if err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("pfcpclient: resolve UPF address %q: %w", upfAddrStr, err)
+	}
+	return &Client{
+		conn:      conn,
+		log:       log,
+		localIP:   localIP,
+		upfAddr:   upfAddr,
+		startTime: uint32(time.Now().Unix() + ntpEpochOffset),
+	}, nil
+}
+
+// Serve runs the PFCP receive loop until ctx is cancelled. Per rule C9,
+// must be started before any Send()-driven call (Associate/Heartbeat/
+// EstablishSession/DeleteSession) can receive a response.
+func (c *Client) Serve(ctx context.Context) error {
+	return c.conn.Serve(ctx)
+}
+
+// Close shuts down the PFCP client's listener.
+func (c *Client) Close() error {
+	return c.conn.Close()
+}
+
+// Associated reports whether the last Associate call succeeded. Used by
+// the session lifecycle to fail fast (without a network round trip) when
+// no association has ever been established.
+func (c *Client) Associated() bool {
+	return c.associated.Load()
+}
+
+// Associate performs PFCP Association Setup against the configured UPF
+// per TS 29.244 Rel-15 §7.4.4.1/§7.4.4.2.
+func (c *Client) Associate(ctx context.Context) error {
+	seq := c.conn.AllocSeq()
+	raw, err := message.MarshalAssociationSetupRequest(seq, ie.NewNodeIDIPv4(c.localIP), c.startTime)
+	if err != nil {
+		return fmt.Errorf("pfcpclient: marshal Association Setup Request: %w", err)
+	}
+	c.log.Info("PFCP: Association Setup Request", "upf", c.upfAddr, "seq", seq)
+	respRaw, err := c.conn.Send(ctx, c.upfAddr, raw)
+	if err != nil {
+		return fmt.Errorf("pfcpclient: send Association Setup Request: %w", err)
+	}
+	resp, err := message.ParseAssociationSetupResponse(respRaw)
+	if err != nil {
+		return fmt.Errorf("pfcpclient: parse Association Setup Response: %w", err)
+	}
+	cause, err := resp.Cause.CauseValue()
+	if err != nil {
+		return fmt.Errorf("pfcpclient: decode Association Setup Response cause: %w", err)
+	}
+	if cause != ie.CauseRequestAccepted {
+		c.associated.Store(false)
+		return fmt.Errorf("pfcpclient: Association Setup rejected by %s: cause=%d", c.upfAddr, cause)
+	}
+	c.associated.Store(true)
+	c.log.Info("PFCP: association established", "upf", c.upfAddr)
+	return nil
+}
+
+// Heartbeat sends a PFCP Heartbeat Request to the UPF per TS 29.244
+// Rel-15 §7.4.2.1/§7.4.2.2.
+func (c *Client) Heartbeat(ctx context.Context) error {
+	seq := c.conn.AllocSeq()
+	raw, err := message.MarshalHeartbeatRequest(seq, c.startTime)
+	if err != nil {
+		return fmt.Errorf("pfcpclient: marshal Heartbeat Request: %w", err)
+	}
+	respRaw, err := c.conn.Send(ctx, c.upfAddr, raw)
+	if err != nil {
+		c.associated.Store(false)
+		return fmt.Errorf("pfcpclient: send Heartbeat Request: %w", err)
+	}
+	if _, err := message.ParseHeartbeatResponse(respRaw); err != nil {
+		return fmt.Errorf("pfcpclient: parse Heartbeat Response: %w", err)
+	}
+	return nil
+}
+
+// RunHeartbeat runs periodic Heartbeat on interval until ctx is
+// cancelled, re-associating automatically if a Heartbeat fails (the UPF
+// may have restarted — a fresh Association Setup is the spec-correct
+// recovery path, not a bare retry of the same Heartbeat).
+func (c *Client) RunHeartbeat(ctx context.Context, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := c.Heartbeat(ctx); err != nil {
+				c.log.Warn("PFCP: heartbeat failed, re-associating", "upf", c.upfAddr, "error", err)
+				if assocErr := c.Associate(ctx); assocErr != nil {
+					c.log.Warn("PFCP: re-association failed", "upf", c.upfAddr, "error", assocErr)
+				}
+			}
+		}
+	}
+}
+
+// EstablishSession sends a PFCP Session Establishment Request per TS
+// 29.244 Rel-15 §7.5.2/§7.5.3. cpSEID is this SMF's own SEID for the new
+// session (the caller allocates it, mirroring vectorcore-sgw's
+// pfcpclient.EstablishSession, which likewise takes a caller-assigned
+// CPFSEID rather than generating one internally).
+type EstablishResult struct {
+	UPSEID      uint64
+	CreatedPDRs []*ie.IE
+}
+
+func (c *Client) EstablishSession(ctx context.Context, cpSEID uint64, createPDRs, createFARs []*ie.IE) (*EstablishResult, error) {
+	if !c.associated.Load() {
+		return nil, fmt.Errorf("pfcpclient: no established PFCP association with %s", c.upfAddr)
+	}
+	seq := c.conn.AllocSeq()
+	raw, err := message.MarshalSessionEstablishmentRequest(seq, ie.NewNodeIDIPv4(c.localIP), ie.NewFSEID(cpSEID, c.localIP), createPDRs, createFARs)
+	if err != nil {
+		return nil, fmt.Errorf("pfcpclient: marshal Session Establishment Request: %w", err)
+	}
+	respRaw, err := c.conn.Send(ctx, c.upfAddr, raw)
+	if err != nil {
+		return nil, fmt.Errorf("pfcpclient: send Session Establishment Request: %w", err)
+	}
+	resp, err := message.ParseSessionEstablishmentResponse(respRaw)
+	if err != nil {
+		return nil, fmt.Errorf("pfcpclient: parse Session Establishment Response: %w", err)
+	}
+	cause, _ := resp.Cause.CauseValue()
+	if cause != ie.CauseRequestAccepted {
+		return nil, fmt.Errorf("pfcpclient: Session Establishment rejected by %s: cause=%d", c.upfAddr, cause)
+	}
+	// C11 (applied to PFCP): UP F-SEID validated present on success by
+	// ParseSessionEstablishmentResponse already.
+	upFSEID, err := resp.UPFSEID.FSEIDValue()
+	if err != nil {
+		return nil, fmt.Errorf("pfcpclient: decode UP F-SEID: %w", err)
+	}
+	return &EstablishResult{UPSEID: upFSEID.SEID, CreatedPDRs: resp.CreatedPDRs}, nil
+}
+
+// DeleteSession sends a PFCP Session Deletion Request per TS 29.244
+// Rel-15 §7.5.6/§7.5.7. upSEID is the UPF's SEID from EstablishSession's
+// result, used as the header SEID per §7.2.2.4.1.
+func (c *Client) DeleteSession(ctx context.Context, upSEID uint64) error {
+	seq := c.conn.AllocSeq()
+	raw, err := message.MarshalSessionDeletionRequest(seq, upSEID)
+	if err != nil {
+		return fmt.Errorf("pfcpclient: marshal Session Deletion Request: %w", err)
+	}
+	respRaw, err := c.conn.Send(ctx, c.upfAddr, raw)
+	if err != nil {
+		return fmt.Errorf("pfcpclient: send Session Deletion Request: %w", err)
+	}
+	resp, err := message.ParseSessionDeletionResponse(respRaw)
+	if err != nil {
+		return fmt.Errorf("pfcpclient: parse Session Deletion Response: %w", err)
+	}
+	cause, _ := resp.Cause.CauseValue()
+	if cause != ie.CauseRequestAccepted {
+		return fmt.Errorf("pfcpclient: Session Deletion rejected by %s: cause=%d", c.upfAddr, cause)
+	}
+	return nil
+}
+
+// ModifySession sends a PFCP Session Modification Request per TS 29.244
+// Rel-15 §7.5.4/§7.5.5. Not called by this phase's own session lifecycle
+// (see package doc comment) — implemented and unit-tested so Stage B
+// (dedicated bearers) has a working seam rather than building this from
+// scratch later.
+func (c *Client) ModifySession(ctx context.Context, upSEID uint64, updateFARs []*ie.IE) error {
+	seq := c.conn.AllocSeq()
+	raw, err := message.MarshalSessionModificationRequest(seq, upSEID, updateFARs)
+	if err != nil {
+		return fmt.Errorf("pfcpclient: marshal Session Modification Request: %w", err)
+	}
+	respRaw, err := c.conn.Send(ctx, c.upfAddr, raw)
+	if err != nil {
+		return fmt.Errorf("pfcpclient: send Session Modification Request: %w", err)
+	}
+	resp, err := message.ParseSessionModificationResponse(respRaw)
+	if err != nil {
+		return fmt.Errorf("pfcpclient: parse Session Modification Response: %w", err)
+	}
+	cause, _ := resp.Cause.CauseValue()
+	if cause != ie.CauseRequestAccepted {
+		return fmt.Errorf("pfcpclient: Session Modification rejected by %s: cause=%d", c.upfAddr, cause)
+	}
+	return nil
+}

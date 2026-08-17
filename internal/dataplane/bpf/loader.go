@@ -1,0 +1,305 @@
+// Package bpf provides the XDP GTP-U fast-path dataplane for the UPF.
+// The BPF program (ebpf/xdp_upf_gtpu.c) attaches to the S5/S8-U and SGi
+// interfaces and performs real GTP-U decapsulation (uplink) / encapsulation
+// (downlink), routed via the kernel FIB rather than a reimplemented routing
+// table (per the Stage A Phase 1 handoff's explicit preference).
+package bpf
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"sync"
+
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/link"
+	"github.com/cilium/ebpf/rlimit"
+)
+
+var removeMemlockOnce sync.Once
+
+// ensureMemlockRemoved raises RLIMIT_MEMLOCK if the kernel still enforces
+// it for BPF map creation (pre-5.11-style accounting, or a container/cgroup
+// configuration that re-imposes it) — without this, BPF map creation fails
+// with "operation not permitted" even when running as root with CAP_BPF.
+// Safe to call more than once; only the first call does anything.
+func ensureMemlockRemoved() {
+	removeMemlockOnce.Do(func() {
+		_ = rlimit.RemoveMemlock()
+	})
+}
+
+const (
+	ActionForward uint8 = 1
+	ActionDrop    uint8 = 2
+)
+
+// XDPDataplane manages the XDP GTP-U program and its BPF maps. It attaches
+// to the S5/S8-U and SGi ingress interfaces; if both resolve to the same
+// Linux ifindex (single-NIC deployment), it attaches once.
+type XDPDataplane struct {
+	objs        XdpUpfGtpuObjects
+	s5uLink     link.Link
+	sgiLink     link.Link
+	s5uIfindex  uint32
+	sgiIfindex  uint32
+	sharedIface bool
+}
+
+// New loads the XDP GTP-U program in xdp-generic mode (the mode that
+// reliably works in VM/sandboxed environments — see loader_test.go and
+// docs/compliance/phase4-xdp-ebpf-dataplane.md).
+func New(s5uIfname, sgiIfname string, maxEntries int) (*XDPDataplane, error) {
+	return NewWithMode(s5uIfname, sgiIfname, maxEntries, "xdp-generic")
+}
+
+// NewWithMode loads the XDP GTP-U program and attaches it to the S5/S8-U
+// and SGi interface ingress hooks. driverMode must be xdp-generic,
+// xdp-native, or xdp-offload.
+func NewWithMode(s5uIfname, sgiIfname string, maxEntries int, driverMode string) (*XDPDataplane, error) {
+	ensureMemlockRemoved()
+
+	s5uIface, err := net.InterfaceByName(s5uIfname)
+	if err != nil {
+		return nil, fmt.Errorf("bpf: S5/S8-U interface %q not found: %w", s5uIfname, err)
+	}
+	sgiIface, err := net.InterfaceByName(sgiIfname)
+	if err != nil {
+		return nil, fmt.Errorf("bpf: SGi interface %q not found: %w", sgiIfname, err)
+	}
+
+	spec, err := LoadXdpUpfGtpu()
+	if err != nil {
+		return nil, fmt.Errorf("bpf: load BPF spec: %w", err)
+	}
+	if maxEntries > 0 {
+		for _, name := range []string{"upf_ul_map", "upf_dl_map", "upf_rule_stats"} {
+			if m, ok := spec.Maps[name]; ok {
+				m.MaxEntries = uint32(maxEntries)
+			}
+		}
+	}
+
+	flags, err := xdpAttachFlags(driverMode)
+	if err != nil {
+		return nil, err
+	}
+
+	d := &XDPDataplane{
+		s5uIfindex:  uint32(s5uIface.Index),
+		sgiIfindex:  uint32(sgiIface.Index),
+		sharedIface: s5uIface.Index == sgiIface.Index,
+	}
+
+	if err := spec.LoadAndAssign(&d.objs, nil); err != nil {
+		return nil, fmt.Errorf("bpf: load BPF objects: %w", err)
+	}
+
+	d.s5uLink, err = link.AttachXDP(link.XDPOptions{
+		Interface: s5uIface.Index,
+		Program:   d.objs.XdpUpfGtpuFunc,
+		Flags:     flags,
+	})
+	if err != nil {
+		d.objs.Close()
+		return nil, fmt.Errorf("bpf: attach XDP to S5/S8-U interface %q mode %s: %w", s5uIfname, driverMode, err)
+	}
+
+	if d.sharedIface {
+		return d, nil
+	}
+
+	d.sgiLink, err = link.AttachXDP(link.XDPOptions{
+		Interface: sgiIface.Index,
+		Program:   d.objs.XdpUpfGtpuFunc,
+		Flags:     flags,
+	})
+	if err != nil {
+		d.s5uLink.Close()
+		d.objs.Close()
+		return nil, fmt.Errorf("bpf: attach XDP to SGi interface %q mode %s: %w", sgiIfname, driverMode, err)
+	}
+
+	return d, nil
+}
+
+func xdpAttachFlags(driverMode string) (link.XDPAttachFlags, error) {
+	switch driverMode {
+	case "", "xdp-generic", "generic":
+		return link.XDPGenericMode, nil
+	case "xdp-native", "native":
+		return link.XDPDriverMode, nil
+	case "xdp-offload":
+		return link.XDPOffloadMode, nil
+	default:
+		return 0, fmt.Errorf("bpf: unsupported XDP driver mode %q", driverMode)
+	}
+}
+
+// S5UIfindex returns the kernel interface index of the S5/S8-U interface.
+func (d *XDPDataplane) S5UIfindex() uint32 { return d.s5uIfindex }
+
+// SGiIfindex returns the kernel interface index of the SGi interface.
+func (d *XDPDataplane) SGiIfindex() uint32 { return d.sgiIfindex }
+
+// SharedInterface reports whether S5/S8-U and SGi share one Linux ifindex.
+func (d *XDPDataplane) SharedInterface() bool { return d.sharedIface }
+
+// ConfigureConfig writes the singleton XDP config map (unknown-TEID
+// disposition, DSCP outer marking).
+func (d *XDPDataplane) ConfigureConfig(unknownTEIDDrop bool, dscpEnabled bool, dscpValue uint8) error {
+	if dscpValue > 63 {
+		return fmt.Errorf("bpf: DSCP must be in range 0-63, got %d", dscpValue)
+	}
+	val := XdpUpfGtpuUpfConfig{
+		UnknownTeidDrop: boolToU8(unknownTEIDDrop),
+		DscpEnabled:     boolToU8(dscpEnabled),
+		DscpValue:       dscpValue,
+	}
+	var key uint32
+	if err := d.objs.UpfConfigMap.Update(key, val, ebpf.UpdateAny); err != nil {
+		return fmt.Errorf("bpf: upf_config_map update: %w", err)
+	}
+	return nil
+}
+
+func boolToU8(v bool) uint8 {
+	if v {
+		return 1
+	}
+	return 0
+}
+
+// InstallULRule inserts or updates one uplink forwarding rule, keyed by
+// the UPF-allocated local uplink TEID.
+func (d *XDPDataplane) InstallULRule(teid uint32, ueIP netip.Addr, action uint8, counterID uint32) error {
+	key := XdpUpfGtpuUpfUlKey{Teid: teid}
+	val := XdpUpfGtpuUpfUlValue{Action: action, UeIp: ipToU32(ueIP), CounterId: counterID}
+	if err := d.objs.UpfUlMap.Put(key, val); err != nil {
+		return fmt.Errorf("bpf: upf_ul_map put teid=%#x: %w", teid, err)
+	}
+	return nil
+}
+
+// RemoveULRule deletes an uplink rule. Returns nil if not present.
+func (d *XDPDataplane) RemoveULRule(teid uint32) error {
+	err := d.objs.UpfUlMap.Delete(XdpUpfGtpuUpfUlKey{Teid: teid})
+	if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+		return fmt.Errorf("bpf: upf_ul_map delete teid=%#x: %w", teid, err)
+	}
+	return nil
+}
+
+// InstallDLRule inserts or updates one downlink forwarding rule, keyed by
+// the UE's IPv4 address.
+func (d *XDPDataplane) InstallDLRule(ueIP netip.Addr, sgwTEID uint32, sgwIP, localIP netip.Addr, action uint8, counterID uint32) error {
+	key := XdpUpfGtpuUpfDlKey{UeIp: ipToU32(ueIP)}
+	val := XdpUpfGtpuUpfDlValue{
+		Action:    action,
+		SgwTeidBe: hostU32ToBE(sgwTEID),
+		SgwIp:     ipToU32(sgwIP),
+		LocalIp:   ipToU32(localIP),
+		CounterId: counterID,
+	}
+	if err := d.objs.UpfDlMap.Put(key, val); err != nil {
+		return fmt.Errorf("bpf: upf_dl_map put ue_ip=%s: %w", ueIP, err)
+	}
+	return nil
+}
+
+// RemoveDLRule deletes a downlink rule. Returns nil if not present.
+func (d *XDPDataplane) RemoveDLRule(ueIP netip.Addr) error {
+	err := d.objs.UpfDlMap.Delete(XdpUpfGtpuUpfDlKey{UeIp: ipToU32(ueIP)})
+	if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+		return fmt.Errorf("bpf: upf_dl_map delete ue_ip=%s: %w", ueIP, err)
+	}
+	return nil
+}
+
+// InitStats creates a zeroed per-CPU entry in upf_rule_stats for counterID.
+// Must be called before traffic arrives for that counter, mirroring
+// vectorcore-sgw's InitStats — a PERCPU_HASH lookup does not auto-create
+// entries.
+func (d *XDPDataplane) InitStats(counterID uint32) error {
+	n, err := ebpf.PossibleCPU()
+	if err != nil {
+		return fmt.Errorf("bpf: possible CPU count: %w", err)
+	}
+	zero := make([]XdpUpfGtpuUpfRuleStats, n)
+	if err := d.objs.UpfRuleStats.Update(counterID, zero, ebpf.UpdateNoExist); err != nil && !errors.Is(err, ebpf.ErrKeyExist) {
+		return fmt.Errorf("bpf: upf_rule_stats init counter_id=%d: %w", counterID, err)
+	}
+	return nil
+}
+
+// ReadStats reads the per-CPU packet/byte counters for counterID.
+func (d *XDPDataplane) ReadStats(counterID uint32) (packets, bytes uint64, ok bool) {
+	var perCPU []XdpUpfGtpuUpfRuleStats
+	if err := d.objs.UpfRuleStats.Lookup(counterID, &perCPU); err != nil {
+		return 0, 0, false
+	}
+	for _, s := range perCPU {
+		packets += s.Packets
+		bytes += s.Bytes
+	}
+	return packets, bytes, true
+}
+
+// RemoveStats deletes the stats entry for counterID. Returns nil if absent.
+func (d *XDPDataplane) RemoveStats(counterID uint32) error {
+	err := d.objs.UpfRuleStats.Delete(counterID)
+	if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+		return fmt.Errorf("bpf: upf_rule_stats delete counter_id=%d: %w", counterID, err)
+	}
+	return nil
+}
+
+// ipToU32 and hostU32ToBE both produce a Go uint32 whose in-memory bytes
+// (as cilium/ebpf writes them — a raw struct copy in the host's native
+// byte order, little-endian on the x86_64/arm64 targets this project
+// builds for) equal the network-byte-order (big-endian) 4 bytes the C
+// program's __be32 fields expect and compare directly against wire bytes.
+// Concretely: memory bytes [b0,b1,b2,b3] (address order) interpreted as a
+// little-endian uint32 is exactly binary.LittleEndian.Uint32([b0,b1,b2,b3])
+// — which is what both helpers below compute. Locked in by
+// TestByteOrderHelpers in loader_test.go; do not "simplify" this without
+// re-verifying against that test, this class of bug is silent (compiles
+// and runs, produces wrong wire bytes).
+func ipToU32(a netip.Addr) uint32 {
+	if !a.IsValid() {
+		return 0
+	}
+	b := a.As4() // network-byte-order (big-endian) IPv4 bytes, e.g. 10.45.0.2 -> [10,45,0,2]
+	return binary.LittleEndian.Uint32(b[:])
+}
+
+// hostU32ToBE converts a host-numeric value (e.g. TEID 0x12345678, meant to
+// appear on the wire as bytes 12 34 56 78) into the Go uint32 that produces
+// those exact bytes when cilium/ebpf writes it into the map in host
+// (little-endian) order.
+func hostU32ToBE(v uint32) uint32 {
+	var be [4]byte
+	binary.BigEndian.PutUint32(be[:], v)
+	return binary.LittleEndian.Uint32(be[:])
+}
+
+// Close detaches the XDP programs and releases all kernel BPF resources.
+func (d *XDPDataplane) Close() error {
+	var first error
+	if d.sgiLink != nil {
+		if err := d.sgiLink.Close(); err != nil && first == nil {
+			first = err
+		}
+	}
+	if d.s5uLink != nil {
+		if err := d.s5uLink.Close(); err != nil && first == nil {
+			first = err
+		}
+	}
+	if err := d.objs.Close(); err != nil && first == nil {
+		first = err
+	}
+	return first
+}

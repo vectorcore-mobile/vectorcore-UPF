@@ -1,0 +1,189 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"runtime"
+	"syscall"
+	"time"
+
+	"net/netip"
+
+	"vectorcore-upf/internal/api"
+	upfconfig "vectorcore-upf/internal/config/upf"
+	"vectorcore-upf/internal/dataplane/bpf"
+	"vectorcore-upf/internal/log"
+	"vectorcore-upf/internal/metrics"
+	"vectorcore-upf/internal/pfcp/transport"
+	"vectorcore-upf/internal/upf/pfcpserver"
+)
+
+var (
+	version   = "dev"
+	buildDate = "unknown"
+)
+
+func main() {
+	var cfgPath string
+	var debug bool
+	var validateOnly bool
+	var showVersion bool
+
+	flag.StringVar(&cfgPath, "c", upfconfig.DefaultPath, "path to UPF YAML config")
+	flag.BoolVar(&debug, "d", false, "enable debug console logging")
+	flag.BoolVar(&validateOnly, "validate", false, "load and validate config, then exit")
+	flag.BoolVar(&showVersion, "v", false, "print version and exit")
+	flag.Parse()
+
+	if showVersion {
+		fmt.Printf("VectorCore UPF %s\nbuild_date: %s\ngo: %s\n", version, buildDate, runtime.Version())
+		return
+	}
+
+	fmt.Fprintf(os.Stdout, "Starting VectorCore UPF %s\n", version)
+
+	cfg, err := upfconfig.Load(cfgPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "VectorCore UPF: %v\n", err)
+		os.Exit(1)
+	}
+	if validateOnly {
+		fmt.Printf("config valid: %s\n", cfgPath)
+		return
+	}
+
+	logger, err := log.New(log.Config{Level: cfg.Logging.Level, File: cfg.Logging.File}, debug)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "VectorCore UPF: %v\n", err)
+		os.Exit(1)
+	}
+	defer logger.Close() //nolint:errcheck
+
+	logger.Info("VectorCore UPF starting",
+		"node_id", cfg.UPF.NodeID,
+		"version", version,
+		"build_date", buildDate,
+		"config", cfgPath,
+		"api", cfg.API.Listen,
+		"metrics", cfg.Metrics.Listen,
+	)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+	go func() {
+		sig := <-sigCh
+		logger.Info("VectorCore UPF shutdown requested", "signal", sig.String())
+		cancel()
+	}()
+
+	metricsSrv := metrics.NewServer(cfg.Metrics.Listen, logger.Logger)
+	if err := metricsSrv.Start(ctx); err != nil {
+		logger.Error("metrics server failed to start", "error", err)
+		os.Exit(1)
+	}
+
+	apiSrv := api.NewServer(cfg.API.Listen, api.BuildInfo{Component: "UPF", Version: version, BuildDate: buildDate}, logger.Logger)
+	if err := apiSrv.Start(ctx); err != nil {
+		logger.Error("API server failed to start", "error", err)
+		os.Exit(1)
+	}
+
+	nodeIP, err := netip.ParseAddr(cfg.PFCP.NodeIP)
+	if err != nil {
+		logger.Error("UPF: invalid pfcp.node_ip", "value", cfg.PFCP.NodeIP, "error", err)
+		os.Exit(1)
+	}
+	// Recovery Time Stamp per TS 29.244 Rel-15 §8.2.65: NTP seconds since
+	// 1900-01-01. This is a distinct concept from GTPv2-C's restart
+	// *counter* — see internal/smf/pfcpclient's ntpEpochOffset doc comment.
+	const ntpEpochOffset = 2208988800
+	recoveryTS := uint32(time.Now().Unix() + ntpEpochOffset)
+
+	pfcpConn, err := transport.Listen(cfg.PFCP.Listen, 3, 5, logger.Logger)
+	if err != nil {
+		logger.Error("PFCP listener failed to start", "error", err)
+		os.Exit(1)
+	}
+	pfcpSrv := pfcpserver.New(nodeIP, recoveryTS, logger.Logger)
+
+	// XDP/eBPF dataplane (Stage A Phase 4). AttachOnStart=false lets the
+	// PFCP control plane run without a working dataplane — the config
+	// default is true for real deployments, but some environments cannot
+	// load BPF programs at all (see
+	// docs/compliance/phase4-xdp-ebpf-dataplane.md) and this keeps the
+	// rest of the UPF (PFCP, session state, API/metrics) usable there.
+	var dp *bpf.XDPDataplane
+	if cfg.Dataplane.AttachOnStart {
+		dp, err = bpf.NewWithMode(cfg.Dataplane.S5UIfname, cfg.Dataplane.SGiIfname, cfg.Dataplane.MapMaxEntries, cfg.Dataplane.DriverMode)
+		if err != nil {
+			logger.Error("UPF: XDP dataplane attach failed", "error", err,
+				"s5u_ifname", cfg.Dataplane.S5UIfname, "sgi_ifname", cfg.Dataplane.SGiIfname, "driver_mode", cfg.Dataplane.DriverMode)
+			os.Exit(1)
+		}
+		if err := dp.ConfigureConfig(cfg.Dataplane.UnknownTEID == "drop", cfg.Dataplane.QoS.Enabled, uint8(cfg.Dataplane.QoS.DSCP)); err != nil {
+			logger.Error("UPF: XDP dataplane config failed", "error", err)
+			os.Exit(1)
+		}
+		pfcpSrv.SetCompiler(bpf.NewCompiler(dp, nodeIP, logger.Logger))
+		logger.Info("UPF: XDP dataplane attached",
+			"s5u_ifname", cfg.Dataplane.S5UIfname, "sgi_ifname", cfg.Dataplane.SGiIfname,
+			"driver_mode", cfg.Dataplane.DriverMode, "shared_interface", dp.SharedInterface())
+	} else {
+		logger.Warn("UPF: dataplane.attach_on_start is false — PFCP sessions will be established with no fast-path dataplane behind them")
+	}
+
+	pfcpConn.SetHandler(pfcpSrv.Handle)
+	// C9: Serve loop must be running before any outbound Send() calls
+	// reach this Conn. This phase's UPF never calls Send (server-side
+	// only), but starting Serve here keeps the liveness invariant true
+	// from the moment the listener exists, matching cmd/vectorcore-smf's
+	// S5/S8-C listener pattern.
+	go func() {
+		if err := pfcpConn.Serve(ctx); err != nil {
+			logger.Error("PFCP serve error", "error", err)
+		}
+	}()
+
+	// The XDP/eBPF dataplane (PDR/FAR/QER compiler, map lifecycle, GTP-U
+	// encap/decap) is added by Stage A Phase 4 per CLAUDE.md. This phase's
+	// UPF terminates PFCP and maintains full PDR/FAR state but moves no
+	// packets.
+
+	logger.Info("VectorCore UPF ready",
+		"api", cfg.API.Listen,
+		"metrics", cfg.Metrics.Listen,
+		"pfcp", cfg.PFCP.Listen,
+	)
+
+	<-ctx.Done()
+
+	shutdownTimeout := time.Duration(cfg.Shutdown.TimeoutSeconds) * time.Second
+	logger.Info("VectorCore UPF shutting down", "timeout", shutdownTimeout)
+
+	if dp != nil && cfg.Dataplane.CleanupOnExit {
+		waitComponent(logger, "dataplane", shutdownTimeout, dp.Close)
+	}
+	waitComponent(logger, "pfcp", shutdownTimeout, pfcpConn.Close)
+	waitComponent(logger, "api", shutdownTimeout, apiSrv.Stop)
+	waitComponent(logger, "metrics", shutdownTimeout, metricsSrv.Stop)
+
+	logger.Info("VectorCore UPF stopped")
+}
+
+func waitComponent(logger *log.Logger, component string, timeout time.Duration, stop func() error) {
+	done := make(chan error, 1)
+	go func() { done <- stop() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			logger.Warn("shutdown component failed", "component", component, "error", err)
+		}
+	case <-time.After(timeout):
+		logger.Error("shutdown timeout", "component", component, "waited", timeout)
+	}
+}
