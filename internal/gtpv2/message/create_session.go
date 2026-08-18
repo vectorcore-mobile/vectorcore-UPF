@@ -146,7 +146,12 @@ type CreateSessionResponseParams struct {
 	PAA            *ie.IE
 	APNRestriction *ie.IE
 	BearerContext  *ie.IE // Bearer Context Created (instance 0) — M
-	Recovery       *ie.IE // included only on first contact with this peer
+	// PCO: C per Table 7.2.2-1 — included only when the request carried a
+	// PCO and this phase has response content to offer for it (Stage A
+	// Phase 5, see internal/gtpv2/pco). Absent is always valid: PCO is
+	// Conditional, not Mandatory, on the response.
+	PCO      *ie.IE
+	Recovery *ie.IE // included only on first contact with this peer
 }
 
 // MarshalCreateSessionResponse builds a Create Session Response.
@@ -181,6 +186,9 @@ func MarshalCreateSessionResponse(req *CreateSessionRequest, cause uint8, p Crea
 	}
 	if p.BearerContext != nil {
 		ies = append(ies, p.BearerContext)
+	}
+	if p.PCO != nil {
+		ies = append(ies, p.PCO)
 	}
 	if p.Recovery != nil {
 		ies = append(ies, p.Recovery)

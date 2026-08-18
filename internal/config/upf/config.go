@@ -32,11 +32,22 @@ type Config struct {
 // uplink/downlink S5/S8-U + SGi instead of S1-U + S5/S8-U.
 type DataplaneConfig struct {
 	// S5UIfname is the Linux interface name for S5/S8-U (GTP-U toward the
-	// SGW-U).
+	// SGW-U). Single/shared across all sessions — see the Phase 4 fix-up
+	// addendum in docs/compliance/phase4-xdp-ebpf-dataplane.md for why
+	// only the SGi side needs multiple interfaces in this phase.
 	S5UIfname string `yaml:"s5u_ifname"`
-	// SGiIfname is the Linux interface name for SGi (routed IPv4 toward
-	// the core/Internet). May equal S5UIfname for a single-NIC deployment.
-	SGiIfname string `yaml:"sgi_ifname"`
+	// SGiInterfaces is this UPF's local map from PFCP Network Instance
+	// identifier (TS 29.244 §8.2.4, matching an APN's smf.yaml
+	// network_instance) to the actual local Linux SGi interface for that
+	// APN — a VLAN sub-interface or a dedicated ethX are each a distinct
+	// netdevice XDP must be separately attached to. This is UPF-local
+	// infrastructure config, deliberately not driven by the SMF (which
+	// may run on a different host and know nothing about this UPF's NICs)
+	// — see docs/compliance/phase4-xdp-ebpf-dataplane.md's fix-up
+	// addendum. May list the same Ifname more than once (e.g. distinct
+	// Network Instances sharing one physical NIC); the loader dedups by
+	// resolved ifindex before attaching.
+	SGiInterfaces []SGiInterfaceConfig `yaml:"sgi_interfaces"`
 	// DriverMode is xdp-generic (default — works in VM/sandboxed
 	// environments), xdp-native, or xdp-offload.
 	DriverMode string `yaml:"driver_mode"`
@@ -57,6 +68,35 @@ type DataplaneConfig struct {
 type DataplaneQoSConfig struct {
 	Enabled bool `yaml:"enabled"`
 	DSCP    int  `yaml:"dscp"`
+}
+
+// SGiInterfaceConfig binds one PFCP Network Instance identifier to the
+// local Linux interface that carries that instance's SGi traffic.
+type SGiInterfaceConfig struct {
+	NetworkInstance string `yaml:"network_instance"`
+	Ifname          string `yaml:"ifname"`
+}
+
+// SGiIfnames returns the configured SGi interface names (may contain
+// duplicates — callers that attach XDP must dedup by resolved ifindex, not
+// by name, since two names can resolve to the same netdevice).
+func (d DataplaneConfig) SGiIfnames() []string {
+	names := make([]string, 0, len(d.SGiInterfaces))
+	for _, s := range d.SGiInterfaces {
+		names = append(names, s.Ifname)
+	}
+	return names
+}
+
+// SGiNetworkInstances returns the set of Network Instance identifiers this
+// UPF has a local SGi interface configured for, for
+// pfcpserver.Server.SetSupportedNetworkInstances.
+func (d DataplaneConfig) SGiNetworkInstances() []string {
+	names := make([]string, 0, len(d.SGiInterfaces))
+	for _, s := range d.SGiInterfaces {
+		names = append(names, s.NetworkInstance)
+	}
+	return names
 }
 
 type UPFConfig struct {
@@ -152,9 +192,22 @@ func (c *Config) validate() error {
 		if c.Dataplane.S5UIfname == "" {
 			return fmt.Errorf("dataplane.s5u_ifname must be set when dataplane.attach_on_start is true")
 		}
-		if c.Dataplane.SGiIfname == "" {
-			return fmt.Errorf("dataplane.sgi_ifname must be set when dataplane.attach_on_start is true")
+		if len(c.Dataplane.SGiInterfaces) == 0 {
+			return fmt.Errorf("dataplane.sgi_interfaces must have at least one entry when dataplane.attach_on_start is true")
 		}
+	}
+	seenNI := make(map[string]struct{}, len(c.Dataplane.SGiInterfaces))
+	for _, s := range c.Dataplane.SGiInterfaces {
+		if s.NetworkInstance == "" {
+			return fmt.Errorf("dataplane.sgi_interfaces: network_instance must be set")
+		}
+		if s.Ifname == "" {
+			return fmt.Errorf("dataplane.sgi_interfaces: ifname must be set for network_instance %q", s.NetworkInstance)
+		}
+		if _, dup := seenNI[s.NetworkInstance]; dup {
+			return fmt.Errorf("dataplane.sgi_interfaces: duplicate network_instance %q", s.NetworkInstance)
+		}
+		seenNI[s.NetworkInstance] = struct{}{}
 	}
 	switch c.Dataplane.DriverMode {
 	case "", "xdp-generic", "xdp-native", "xdp-offload":

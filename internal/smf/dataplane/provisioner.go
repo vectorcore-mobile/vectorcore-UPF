@@ -38,6 +38,16 @@ type SessionRef struct {
 	// FAR's Outer Header Creation target. Zero value if the SGW didn't
 	// include it — see Provision's doc comment for what happens then.
 	SGWUplinkFTEID FTEID
+	// NetworkInstance is this session's APN's Network Instance identifier
+	// (TS 29.244 Rel-15 §8.2.4), set on the uplink FAR's Forwarding
+	// Parameters so the UPF can resolve which local SGi interface this
+	// session's uplink traffic egresses through — see
+	// docs/compliance/phase4-xdp-ebpf-dataplane.md's fix-up addendum for
+	// why this can't be a Linux interface name in SMF config (the SMF may
+	// run on a different host than the UPF). Empty is legal (Network
+	// Instance is O per Table 7.5.2.3-2) but means the UPF cannot
+	// disambiguate multiple SGi interfaces for this session.
+	NetworkInstance string
 }
 
 // Provisioned is what a successful Provision call returns: the PGW-U-role
@@ -100,8 +110,12 @@ func (s *StubProvisioner) Release(_ context.Context, _ SessionRef, p Provisioned
 // S5/S8-U TEID (CHOOSE), returned in Created PDR and used as this
 // session's UPFUserPlaneFTEID.
 // FAR 1 (uplink forward): Apply Action=FORW, Forwarding Parameters{Dest
-// Interface=Core} — plain IP forward to SGi, no outer header (already
-// removed at the PDR).
+// Interface=Core[, Network Instance=sess.NetworkInstance]} — plain IP
+// forward to SGi, no outer header (already removed at the PDR). Network
+// Instance (TS 29.244 §8.2.4) is included when known so the UPF can
+// resolve which of its (possibly several, per-APN) local SGi interfaces
+// to use — see the Phase 4 fix-up addendum in
+// docs/compliance/phase4-xdp-ebpf-dataplane.md.
 //
 // PDR 2 (downlink): PDI{Source Interface=Core, UE IP Address=<ue ip>,
 // destination} + FAR ID=2 — matches packets destined to the UE arriving
@@ -145,10 +159,18 @@ func (p *PFCPProvisioner) Provision(ctx context.Context, sess SessionRef) (Provi
 		ie.NewOuterHeaderRemoval(ie.OHRDescGTPUUDPIPv4),
 		ie.NewFARID(farIDUplink),
 	)
+	fwdParams1 := []*ie.IE{ie.NewDestinationInterface(ie.InterfaceCore)}
+	if sess.NetworkInstance != "" {
+		// Table 7.5.2.3-2: Network Instance is O, "identif[ies] the Network
+		// instance towards which to send the outgoing packet" — this is
+		// the wire-level answer to "which SGi interface" without the SMF
+		// ever naming a Linux interface itself.
+		fwdParams1 = append(fwdParams1, ie.NewNetworkInstance(sess.NetworkInstance))
+	}
 	createFAR1 := ie.NewCreateFAR(
 		ie.NewFARID(farIDUplink),
 		ie.NewApplyAction(ie.ApplyActionFORW),
-		ie.NewForwardingParameters(ie.NewDestinationInterface(ie.InterfaceCore)),
+		ie.NewForwardingParameters(fwdParams1...),
 	)
 
 	createPDR2 := ie.NewCreatePDR(

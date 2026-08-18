@@ -31,6 +31,21 @@ gtpc:
 apns:
   - name: "internet"
     ipv4_pool: "10.45.0.0/16"
+    # PFCP Network Instance identifier (TS 29.244 §8.2.4), sent to the UPF
+    # so it can pick the right local SGi interface for this APN. Not a
+    # Linux interface name — the UPF owns that mapping in its own
+    # upf.yaml (dataplane.sgi_interfaces), since the SMF may run on a
+    # different host. Defaults to the APN name if omitted.
+    network_instance: "internet"
+    # DNS server IPv4 addresses (primary first, up to 2) and IPv4 link
+    # MTU offered via the PCO container (TS 24.008 §10.5.6.3.1 container
+    # IDs 0x000D / 0x0010) when the UE requests them — Stage A Phase 5.
+    # Both optional; a container is only sent for what's both requested
+    # and configured (internal/gtpv2/pco).
+    dns:
+      - "8.8.8.8"
+      - "8.8.4.4"
+    mtu: 1400
 
 # PFCP client toward the UPF (Stage A Phase 3, internal/smf/pfcpclient /
 # internal/smf/dataplane.PFCPProvisioner). See CLAUDE.md rule C21.

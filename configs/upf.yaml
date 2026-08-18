@@ -11,10 +11,22 @@ pfcp:
 
 # XDP/eBPF dataplane (Stage A Phase 4, internal/dataplane/bpf + ebpf/xdp_upf_gtpu.c).
 dataplane:
-  # Real interface names — set to your S5/S8-U and SGi NICs. May be equal
-  # for a single-NIC deployment.
+  # Real interface name for S5/S8-U (GTP-U toward the SGW-U) — single/shared
+  # across all sessions.
   s5u_ifname: "eth0"
-  sgi_ifname: "eth1"
+  # Per-APN SGi interfaces: maps each PFCP Network Instance (matching an
+  # APN's smf.yaml network_instance — the SMF never names an interface
+  # directly, since it may run on a different host, see the Phase 4
+  # fix-up addendum in docs/compliance/phase4-xdp-ebpf-dataplane.md) to
+  # this UPF's actual local interface for that APN's SGi traffic. Each
+  # entry may be a VLAN sub-interface or a dedicated ethX (each a
+  # distinct netdevice XDP attaches to separately) — not a legacy
+  # `ethX:N` secondary-IP alias, which shares its parent's ifindex and
+  # needs no separate entry. Two entries may share the same ifname (e.g.
+  # untagged + a VLAN on one NIC); the loader dedups by resolved ifindex.
+  sgi_interfaces:
+    - network_instance: "internet"
+      ifname: "eth1"
   # xdp-generic works in VM/sandboxed environments; xdp-native attaches in
   # the NIC driver's XDP path where the driver supports it.
   driver_mode: "xdp-generic"

@@ -217,6 +217,56 @@ func TestOuterHeaderRemovalWireFormat(t *testing.T) {
 	}
 }
 
+// TestNetworkInstanceWireFormat verifies the Network Instance IE per TS
+// 29.244 Rel-15 §8.2.4 Figure 8.2.4-1 (Type=22, an OctetString value with
+// no fixed structure beyond the generic TLV) against bytes derived from
+// the figure, and its round trip.
+func TestNetworkInstanceWireFormat(t *testing.T) {
+	got := ie.NewNetworkInstance("internet").Marshal()
+	want := []byte{0x00, 0x16, 0x00, 0x08, 'i', 'n', 't', 'e', 'r', 'n', 'e', 't'} // Type=22=0x16, Length=8
+	if !bytes.Equal(got, want) {
+		t.Fatalf("NewNetworkInstance(\"internet\").Marshal() = % x, want % x", got, want)
+	}
+
+	parsed, err := ie.ParseIEs(got)
+	if err != nil {
+		t.Fatalf("ParseIEs: %v", err)
+	}
+	if len(parsed) != 1 {
+		t.Fatalf("ParseIEs: got %d IEs, want 1", len(parsed))
+	}
+	ni, err := parsed[0].NetworkInstanceValue()
+	if err != nil {
+		t.Fatalf("NetworkInstanceValue: %v", err)
+	}
+	if ni != "internet" {
+		t.Errorf("NetworkInstanceValue() = %q, want %q", ni, "internet")
+	}
+}
+
+// TestNetworkInstanceEmptyValue verifies the zero-length case (spec-legal
+// — Network Instance's "Variable Length" per Table 8.1.2-1 does not
+// exclude an empty OctetString): must round-trip without error, not be
+// confused with "IE absent".
+func TestNetworkInstanceEmptyValue(t *testing.T) {
+	got := ie.NewNetworkInstance("").Marshal()
+	want := []byte{0x00, 0x16, 0x00, 0x00}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("NewNetworkInstance(\"\").Marshal() = % x, want % x", got, want)
+	}
+	parsed, err := ie.ParseIEs(got)
+	if err != nil {
+		t.Fatalf("ParseIEs: %v", err)
+	}
+	ni, err := parsed[0].NetworkInstanceValue()
+	if err != nil {
+		t.Fatalf("NetworkInstanceValue: %v", err)
+	}
+	if ni != "" {
+		t.Errorf("NetworkInstanceValue() = %q, want empty", ni)
+	}
+}
+
 // TestPDRIDFARIDPrecedenceWireFormat spot-checks the remaining scalar IE
 // encodings against their spec-defined widths: PDR ID is 2 octets
 // (§8.2.36), FAR ID and Precedence are 4 octets (§8.2.74, §8.2.11).
@@ -284,6 +334,8 @@ func FuzzParseIEs(f *testing.F) {
 		ie.NewUEIPAddressDest(netip.MustParseAddr("10.45.0.7")).Marshal(),
 		ie.NewOuterHeaderCreation(ie.OHCDescGTPUUDPIPv4, 1, netip.MustParseAddr("203.0.113.5")).Marshal(),
 		ie.NewCreatePDR(ie.NewPDRID(1), ie.NewPrecedence(100), ie.NewPDI(ie.NewSourceInterface(0), ie.NewFTEIDChoose()), ie.NewFARID(1)).Marshal(),
+		ie.NewNetworkInstance("internet").Marshal(),
+		ie.NewNetworkInstance("").Marshal(),
 		{},
 		{0x00, 0x13, 0x00},
 	}

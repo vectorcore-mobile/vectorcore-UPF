@@ -22,15 +22,15 @@ import (
 func TestBPFAttachDetach(t *testing.T) {
 	h := newHarness(t)
 
-	dp, err := New(h.s5u.name, h.sgi.name, 1024)
+	dp, err := New(h.s5u.name, []string{h.sgi.name}, 1024)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 	if dp.S5UIfindex() != uint32(h.s5u.ifindex) {
 		t.Errorf("S5UIfindex: got %d, want %d", dp.S5UIfindex(), h.s5u.ifindex)
 	}
-	if dp.SGiIfindex() != uint32(h.sgi.ifindex) {
-		t.Errorf("SGiIfindex: got %d, want %d", dp.SGiIfindex(), h.sgi.ifindex)
+	if got := dp.SGiIfindexes(); len(got) != 1 || got[0] != uint32(h.sgi.ifindex) {
+		t.Errorf("SGiIfindexes: got %v, want [%d]", got, h.sgi.ifindex)
 	}
 	if dp.SharedInterface() {
 		t.Errorf("SharedInterface: got true, want false (distinct veths)")
@@ -43,7 +43,7 @@ func TestBPFAttachDetach(t *testing.T) {
 func TestBPFAttachDetachSharedInterface(t *testing.T) {
 	h := newHarness(t)
 
-	dp, err := New(h.s5u.name, h.s5u.name, 1024)
+	dp, err := New(h.s5u.name, []string{h.s5u.name}, 1024)
 	if err != nil {
 		t.Fatalf("New shared interface: %v", err)
 	}
@@ -72,7 +72,7 @@ func mustAddr(ip net.IP) netip.Addr {
 
 func TestBPFUplinkDecapsulation(t *testing.T) {
 	h := newHarness(t)
-	dp, err := New(h.s5u.name, h.sgi.name, 1024)
+	dp, err := New(h.s5u.name, []string{h.sgi.name}, 1024)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -126,7 +126,7 @@ func TestBPFUplinkDecapsulation(t *testing.T) {
 
 func TestBPFDownlinkEncapsulation(t *testing.T) {
 	h := newHarness(t)
-	dp, err := New(h.s5u.name, h.sgi.name, 1024)
+	dp, err := New(h.s5u.name, []string{h.sgi.name}, 1024)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -181,7 +181,7 @@ func TestBPFDownlinkEncapsulation(t *testing.T) {
 
 func TestBPFDownlinkDSCPMarking(t *testing.T) {
 	h := newHarness(t)
-	dp, err := New(h.s5u.name, h.sgi.name, 1024)
+	dp, err := New(h.s5u.name, []string{h.sgi.name}, 1024)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -219,7 +219,7 @@ func TestBPFDownlinkDSCPMarking(t *testing.T) {
 
 func TestBPFUplinkUnknownTEIDPassesByDefault(t *testing.T) {
 	h := newHarness(t)
-	dp, err := New(h.s5u.name, h.sgi.name, 1024)
+	dp, err := New(h.s5u.name, []string{h.sgi.name}, 1024)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -246,7 +246,7 @@ func TestBPFUplinkUnknownTEIDPassesByDefault(t *testing.T) {
 
 func TestBPFUplinkUnknownTEIDDropWhenConfigured(t *testing.T) {
 	h := newHarness(t)
-	dp, err := New(h.s5u.name, h.sgi.name, 1024)
+	dp, err := New(h.s5u.name, []string{h.sgi.name}, 1024)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -275,7 +275,7 @@ func TestBPFUplinkUnknownTEIDDropWhenConfigured(t *testing.T) {
 
 func TestBPFAntiSpoofingDropsMismatchedSourceIP(t *testing.T) {
 	h := newHarness(t)
-	dp, err := New(h.s5u.name, h.sgi.name, 1024)
+	dp, err := New(h.s5u.name, []string{h.sgi.name}, 1024)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -313,7 +313,7 @@ func TestBPFAntiSpoofingDropsMismatchedSourceIP(t *testing.T) {
 
 func TestBPFMalformedPacketsAreSafe(t *testing.T) {
 	h := newHarness(t)
-	dp, err := New(h.s5u.name, h.sgi.name, 1024)
+	dp, err := New(h.s5u.name, []string{h.sgi.name}, 1024)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -332,12 +332,12 @@ func TestBPFMalformedPacketsAreSafe(t *testing.T) {
 	captureFd := openRawSocket(t, h.sgiPeer.ifindex, unix.ETH_P_ALL, 300*time.Millisecond)
 
 	cases := [][]byte{
-		{},                     // empty
-		make([]byte, 1),        // 1 byte
-		make([]byte, 13),       // shorter than an Ethernet header
-		make([]byte, 30),       // Eth + partial IP header
-		make([]byte, 41),       // Eth+IP, no room for UDP
-		make([]byte, 49),       // Eth+IP+UDP, GTP-U header truncated by 1 byte
+		{},               // empty
+		make([]byte, 1),  // 1 byte
+		make([]byte, 13), // shorter than an Ethernet header
+		make([]byte, 30), // Eth + partial IP header
+		make([]byte, 41), // Eth+IP, no room for UDP
+		make([]byte, 49), // Eth+IP+UDP, GTP-U header truncated by 1 byte
 	}
 	for i, c := range cases {
 		if err := unix.Send(injectFd, c, 0); err != nil {

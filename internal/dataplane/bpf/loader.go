@@ -37,37 +37,87 @@ const (
 )
 
 // XDPDataplane manages the XDP GTP-U program and its BPF maps. It attaches
-// to the S5/S8-U and SGi ingress interfaces; if both resolve to the same
-// Linux ifindex (single-NIC deployment), it attaches once.
+// to the S5/S8-U ingress interface and every configured SGi ingress
+// interface (per-APN, e.g. distinct VLAN sub-interfaces — see
+// docs/compliance/phase4-xdp-ebpf-dataplane.md's Phase 4 fix-up addendum),
+// deduped by resolved Linux ifindex so a name that turns out to share the
+// S5/S8-U interface's ifindex (or another SGi entry's) is never attached
+// twice.
 type XDPDataplane struct {
 	objs        XdpUpfGtpuObjects
 	s5uLink     link.Link
-	sgiLink     link.Link
+	sgiLinks    []link.Link
 	s5uIfindex  uint32
-	sgiIfindex  uint32
-	sharedIface bool
+	sgiIfindex  []uint32 // unique ifindexes actually attached for SGi (excludes any equal to s5uIfindex)
+	sharedIface bool     // true if at least one configured SGi ifname resolved to the S5/S8-U ifindex
 }
 
 // New loads the XDP GTP-U program in xdp-generic mode (the mode that
 // reliably works in VM/sandboxed environments — see loader_test.go and
 // docs/compliance/phase4-xdp-ebpf-dataplane.md).
-func New(s5uIfname, sgiIfname string, maxEntries int) (*XDPDataplane, error) {
-	return NewWithMode(s5uIfname, sgiIfname, maxEntries, "xdp-generic")
+func New(s5uIfname string, sgiIfnames []string, maxEntries int) (*XDPDataplane, error) {
+	return NewWithMode(s5uIfname, sgiIfnames, maxEntries, "xdp-generic")
+}
+
+// sgiTarget is one configured SGi interface, resolved to its Linux ifindex.
+type sgiTarget struct {
+	name    string
+	ifindex uint32
+}
+
+// dedupSGiTargets returns the unique targets among targets by ifindex,
+// excluding s5uIfindex, preserving first-seen order (the surviving entry
+// for a repeated ifindex keeps the first name seen — used only for
+// diagnostics, since attach itself operates on the ifindex). Pure function
+// — no kernel/BPF dependency — so it is unit-testable even where real BPF
+// attach is not (see loader_test.go and the sandbox limitation documented
+// in docs/compliance/phase4-xdp-ebpf-dataplane.md).
+func dedupSGiTargets(s5uIfindex uint32, targets []sgiTarget) []sgiTarget {
+	seen := map[uint32]struct{}{s5uIfindex: {}}
+	var out []sgiTarget
+	for _, t := range targets {
+		if _, ok := seen[t.ifindex]; ok {
+			continue
+		}
+		seen[t.ifindex] = struct{}{}
+		out = append(out, t)
+	}
+	return out
 }
 
 // NewWithMode loads the XDP GTP-U program and attaches it to the S5/S8-U
-// and SGi interface ingress hooks. driverMode must be xdp-generic,
-// xdp-native, or xdp-offload.
-func NewWithMode(s5uIfname, sgiIfname string, maxEntries int, driverMode string) (*XDPDataplane, error) {
+// interface and every configured SGi interface's ingress hook. driverMode
+// must be xdp-generic, xdp-native, or xdp-offload.
+func NewWithMode(s5uIfname string, sgiIfnames []string, maxEntries int, driverMode string) (*XDPDataplane, error) {
 	ensureMemlockRemoved()
+
+	if len(sgiIfnames) == 0 {
+		return nil, fmt.Errorf("bpf: at least one SGi interface must be configured")
+	}
 
 	s5uIface, err := net.InterfaceByName(s5uIfname)
 	if err != nil {
 		return nil, fmt.Errorf("bpf: S5/S8-U interface %q not found: %w", s5uIfname, err)
 	}
-	sgiIface, err := net.InterfaceByName(sgiIfname)
-	if err != nil {
-		return nil, fmt.Errorf("bpf: SGi interface %q not found: %w", sgiIfname, err)
+	s5uIfindex := uint32(s5uIface.Index)
+
+	targets := make([]sgiTarget, 0, len(sgiIfnames))
+	sharedIface := false
+	for _, name := range sgiIfnames {
+		iface, err := net.InterfaceByName(name)
+		if err != nil {
+			return nil, fmt.Errorf("bpf: SGi interface %q not found: %w", name, err)
+		}
+		idx := uint32(iface.Index)
+		if idx == s5uIfindex {
+			sharedIface = true
+		}
+		targets = append(targets, sgiTarget{name: name, ifindex: idx})
+	}
+	attachTargets := dedupSGiTargets(s5uIfindex, targets)
+	attachIfindexes := make([]uint32, len(attachTargets))
+	for i, t := range attachTargets {
+		attachIfindexes[i] = t.ifindex
 	}
 
 	spec, err := LoadXdpUpfGtpu()
@@ -88,9 +138,9 @@ func NewWithMode(s5uIfname, sgiIfname string, maxEntries int, driverMode string)
 	}
 
 	d := &XDPDataplane{
-		s5uIfindex:  uint32(s5uIface.Index),
-		sgiIfindex:  uint32(sgiIface.Index),
-		sharedIface: s5uIface.Index == sgiIface.Index,
+		s5uIfindex:  s5uIfindex,
+		sgiIfindex:  attachIfindexes,
+		sharedIface: sharedIface,
 	}
 
 	if err := spec.LoadAndAssign(&d.objs, nil); err != nil {
@@ -98,7 +148,7 @@ func NewWithMode(s5uIfname, sgiIfname string, maxEntries int, driverMode string)
 	}
 
 	d.s5uLink, err = link.AttachXDP(link.XDPOptions{
-		Interface: s5uIface.Index,
+		Interface: int(s5uIfindex),
 		Program:   d.objs.XdpUpfGtpuFunc,
 		Flags:     flags,
 	})
@@ -107,19 +157,17 @@ func NewWithMode(s5uIfname, sgiIfname string, maxEntries int, driverMode string)
 		return nil, fmt.Errorf("bpf: attach XDP to S5/S8-U interface %q mode %s: %w", s5uIfname, driverMode, err)
 	}
 
-	if d.sharedIface {
-		return d, nil
-	}
-
-	d.sgiLink, err = link.AttachXDP(link.XDPOptions{
-		Interface: sgiIface.Index,
-		Program:   d.objs.XdpUpfGtpuFunc,
-		Flags:     flags,
-	})
-	if err != nil {
-		d.s5uLink.Close()
-		d.objs.Close()
-		return nil, fmt.Errorf("bpf: attach XDP to SGi interface %q mode %s: %w", sgiIfname, driverMode, err)
+	for _, t := range attachTargets {
+		l, err := link.AttachXDP(link.XDPOptions{
+			Interface: int(t.ifindex),
+			Program:   d.objs.XdpUpfGtpuFunc,
+			Flags:     flags,
+		})
+		if err != nil {
+			d.Close()
+			return nil, fmt.Errorf("bpf: attach XDP to SGi interface %q (ifindex %d) mode %s: %w", t.name, t.ifindex, driverMode, err)
+		}
+		d.sgiLinks = append(d.sgiLinks, l)
 	}
 
 	return d, nil
@@ -141,10 +189,14 @@ func xdpAttachFlags(driverMode string) (link.XDPAttachFlags, error) {
 // S5UIfindex returns the kernel interface index of the S5/S8-U interface.
 func (d *XDPDataplane) S5UIfindex() uint32 { return d.s5uIfindex }
 
-// SGiIfindex returns the kernel interface index of the SGi interface.
-func (d *XDPDataplane) SGiIfindex() uint32 { return d.sgiIfindex }
+// SGiIfindexes returns the unique kernel interface indexes actually
+// attached for SGi (excludes any that equal S5UIfindex — see
+// SharedInterface).
+func (d *XDPDataplane) SGiIfindexes() []uint32 { return d.sgiIfindex }
 
-// SharedInterface reports whether S5/S8-U and SGi share one Linux ifindex.
+// SharedInterface reports whether at least one configured SGi interface
+// resolved to the same Linux ifindex as S5/S8-U (single-NIC deployment for
+// that Network Instance — no separate attach was made for it).
 func (d *XDPDataplane) SharedInterface() bool { return d.sharedIface }
 
 // ConfigureConfig writes the singleton XDP config map (unknown-TEID
@@ -288,8 +340,11 @@ func hostU32ToBE(v uint32) uint32 {
 // Close detaches the XDP programs and releases all kernel BPF resources.
 func (d *XDPDataplane) Close() error {
 	var first error
-	if d.sgiLink != nil {
-		if err := d.sgiLink.Close(); err != nil && first == nil {
+	for _, l := range d.sgiLinks {
+		if l == nil {
+			continue
+		}
+		if err := l.Close(); err != nil && first == nil {
 			first = err
 		}
 	}

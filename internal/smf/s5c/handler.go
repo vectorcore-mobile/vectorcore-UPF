@@ -14,6 +14,7 @@ import (
 
 	"vectorcore-upf/internal/gtpv2/ie"
 	"vectorcore-upf/internal/gtpv2/message"
+	"vectorcore-upf/internal/gtpv2/pco"
 	"vectorcore-upf/internal/gtpv2/transport"
 	"vectorcore-upf/internal/smf/dataplane"
 	"vectorcore-upf/internal/smf/ippool"
@@ -26,6 +27,19 @@ import (
 type APN struct {
 	Name string
 	Pool *ippool.Pool
+	// NetworkInstance is this APN's PFCP Network Instance identifier (TS
+	// 29.244 Rel-15 §8.2.4), sent to the UPF on the uplink FAR so it can
+	// resolve the correct local SGi interface. Defaults to Name — see
+	// internal/config/smf.
+	NetworkInstance string
+	// DNS is this APN's DNS server IPv4 addresses (primary first),
+	// offered in the response PCO container when requested (Stage A
+	// Phase 5, TS 24.008 §10.5.6.3.1 container 0x000D). May be empty.
+	DNS []netip.Addr
+	// MTU is this APN's IPv4 link MTU in octets, offered in the response
+	// PCO container when requested (Stage A Phase 5, TS 24.008
+	// §10.5.6.3.1 container 0x0010). 0 means "not offered".
+	MTU uint16
 }
 
 // Handler is the SMF's S5/S8-C server-side handler.
@@ -105,6 +119,58 @@ func (h *Handler) handleEcho(conn *transport.Conn, addr *net.UDPAddr, hdr messag
 }
 
 func (h *Handler) recovery() *ie.IE { return ie.NewRecovery(h.recoveryC.Value()) }
+
+// buildResponsePCO implements Stage A Phase 5's PCO baseline: DNS and IPv4
+// MTU, per TS 24.008 §10.5.6.3.1 (see internal/gtpv2/pco). Returns nil if
+// reqPCO is absent/unparseable or the request carried nothing this phase
+// supports responding to — PCO is Conditional on the response (Table
+// 7.2.2-1), never Mandatory, so "nothing to offer" is a normal outcome,
+// not an error.
+//
+// Per TS 24.008's own unsupported-container rule ("If the additional
+// parameters list contains a container identifier that is not supported
+// by the receiving entity the corresponding unit shall be ignored"):
+// anything the UE requests beyond DNS/MTU (P-CSCF, IPv6 items, MSISDN,
+// etc. — out of scope until later stages) is silently omitted from the
+// response, never rejected or logged as an error.
+func (h *Handler) buildResponsePCO(apn *APN, reqPCO *ie.IE) *ie.IE {
+	if reqPCO == nil {
+		return nil
+	}
+	raw, err := reqPCO.PCOValue()
+	if err != nil {
+		return nil
+	}
+	reqContainer, err := pco.Parse(raw)
+	if err != nil {
+		// Malformed PCO from the UE: per this phase's scope, respond with
+		// no PCO at all rather than rejecting the whole session over a
+		// non-critical optional container — the session's other IEs are
+		// still valid and independently mandatory-checked.
+		h.log.Warn("S5/S8-C: malformed PCO in Create Session Request, omitting PCO from response", "error", err)
+		return nil
+	}
+
+	resp := &pco.Container{ConfigProtocol: pco.ConfigProtocolPPP}
+	if reqContainer.Has(pco.IDDNSServerIPv4Request) {
+		for _, d := range apn.DNS {
+			a4 := d.As4()
+			resp.Entries = append(resp.Entries, pco.NewDNSServerIPv4(a4))
+		}
+	}
+	if reqContainer.Has(pco.IDIPv4LinkMTURequest) && apn.MTU != 0 {
+		resp.Entries = append(resp.Entries, pco.NewIPv4LinkMTU(apn.MTU))
+	}
+	// IDIPAddressAllocViaNAS: MS-to-network-only indicator per TS 24.008
+	// (network-to-MS list marks 0x000A "Reserved") — never echoed back,
+	// and this project always allocates via NAS signalling regardless, so
+	// no state needs to change in response to seeing it.
+
+	if len(resp.Entries) == 0 {
+		return nil
+	}
+	return ie.NewPCO(resp.Marshal())
+}
 
 // handleCreateSession implements Create Session Request/Response per TS
 // 29.274 Rel-15 §7.2.1/§7.2.2 — see the compliance doc's IE-conditionality
@@ -211,6 +277,7 @@ func (h *Handler) handleCreateSession(conn *transport.Conn, addr *net.UDPAddr, h
 
 	provisioned, err := h.dataplane.Provision(context.Background(), dataplane.SessionRef{
 		IMSI: imsi, EBI: ebi, UEIP: ueIP, SGWUplinkFTEID: sgwUplinkFTEID,
+		NetworkInstance: apn.NetworkInstance,
 	})
 	if err != nil {
 		h.log.Error("S5/S8-C: dataplane provisioning failed", "from", addr, "imsi", imsi, "error", err)
@@ -275,6 +342,7 @@ func (h *Handler) handleCreateSession(conn *transport.Conn, addr *net.UDPAddr, h
 		PAA:            ie.NewPAA(ie.PDNTypeIPv4, ueIP),
 		APNRestriction: ie.NewAPNRestriction(0), // least restrictive — see compliance doc
 		BearerContext:  bearerCtx,
+		PCO:            h.buildResponsePCO(apn, req.PCO),
 		Recovery:       h.recovery(),
 	})
 	if err != nil {

@@ -102,6 +102,18 @@ func uplinkFAR() *ie.IE {
 		ie.NewForwardingParameters(ie.NewDestinationInterface(ie.InterfaceCore)))
 }
 
+// uplinkFARWithNI is uplinkFAR with a Network Instance IE on its
+// Forwarding Parameters (Stage A Phase 4 fix-up — TS 29.244 Rel-15 Table
+// 7.5.2.3-2, O, "identif[ies] the Network instance towards which to send
+// the outgoing packet").
+func uplinkFARWithNI(networkInstance string) *ie.IE {
+	return ie.NewCreateFAR(ie.NewFARID(1), ie.NewApplyAction(ie.ApplyActionFORW),
+		ie.NewForwardingParameters(
+			ie.NewDestinationInterface(ie.InterfaceCore),
+			ie.NewNetworkInstance(networkInstance),
+		))
+}
+
 func downlinkPDR(ueIP netip.Addr) *ie.IE {
 	return ie.NewCreatePDR(ie.NewPDRID(2), ie.NewPrecedence(200),
 		ie.NewPDI(ie.NewSourceInterface(ie.InterfaceCore), ie.NewUEIPAddressDest(ueIP)), ie.NewFARID(2))
@@ -199,6 +211,83 @@ func TestSessionEstablishment_Success(t *testing.T) {
 	far2 := sess.FARs[2]
 	if far2.ApplyAction != ie.ApplyActionFORW || !far2.HasOHC || far2.OHCTEID != 0x11223344 || far2.OHCIPv4 != sgwIP {
 		t.Fatalf("downlink FAR state = %+v, want OHC TEID=0x11223344 IP=%v", far2, sgwIP)
+	}
+}
+
+// ── Network Instance (Stage A Phase 4 fix-up) ───────────────────────────
+
+// TestSessionEstablishment_NetworkInstanceRecordedWhenUnrestricted verifies
+// that a FAR's Network Instance is parsed and stored on the authoritative
+// session state even when this UPF has no local SGi config to validate
+// against (SetSupportedNetworkInstances never called / called with an
+// empty list) — the "dataplane disabled" case must not block PFCP.
+func TestSessionEstablishment_NetworkInstanceRecordedWhenUnrestricted(t *testing.T) {
+	h := newHarness(t)
+	h.associate(t)
+
+	ueIP := netip.MustParseAddr("10.45.0.2")
+	sgwIP := netip.MustParseAddr("127.0.0.9")
+	resp := establish(t, h, 0xC0FFEE,
+		[]*ie.IE{uplinkPDR(), downlinkPDR(ueIP)},
+		[]*ie.IE{uplinkFARWithNI("internet"), downlinkFARWithOHC(0x11223344, sgwIP)})
+
+	cause, _ := resp.Cause.CauseValue()
+	if cause != ie.CauseRequestAccepted {
+		t.Fatalf("cause = %d, want accepted (no SGi config configured — Network Instance must not be validated)", cause)
+	}
+	upFSEID, _ := resp.UPFSEID.FSEIDValue()
+	sess, ok := h.srv.Session(upFSEID.SEID)
+	if !ok {
+		t.Fatalf("no server-side session for UP-SEID %d", upFSEID.SEID)
+	}
+	if got := sess.FARs[1].NetworkInstance; got != "internet" {
+		t.Errorf("uplink FAR NetworkInstance = %q, want %q", got, "internet")
+	}
+}
+
+// TestSessionEstablishment_AcceptsSupportedNetworkInstance verifies the
+// positive case with SGi config actually restricting Network Instances:
+// a FAR naming a configured one is accepted.
+func TestSessionEstablishment_AcceptsSupportedNetworkInstance(t *testing.T) {
+	h := newHarness(t)
+	h.srv.SetSupportedNetworkInstances([]string{"internet", "ims"})
+	h.associate(t)
+
+	ueIP := netip.MustParseAddr("10.45.0.2")
+	sgwIP := netip.MustParseAddr("127.0.0.9")
+	resp := establish(t, h, 0xC0FFEE,
+		[]*ie.IE{uplinkPDR(), downlinkPDR(ueIP)},
+		[]*ie.IE{uplinkFARWithNI("internet"), downlinkFARWithOHC(0x11223344, sgwIP)})
+
+	cause, _ := resp.Cause.CauseValue()
+	if cause != ie.CauseRequestAccepted {
+		t.Fatalf("cause = %d, want accepted (\"internet\" is in the configured set)", cause)
+	}
+}
+
+// TestSessionEstablishment_RejectsUnsupportedNetworkInstance is the fix's
+// core correctness property: a FAR naming a Network Instance this UPF has
+// no local SGi interface configured for must be rejected outright, per
+// the Phase 4 fix-up addendum in docs/compliance/phase4-xdp-ebpf-dataplane.md
+// — installing it anyway would silently create a FAR whose traffic could
+// never egress correctly.
+func TestSessionEstablishment_RejectsUnsupportedNetworkInstance(t *testing.T) {
+	h := newHarness(t)
+	h.srv.SetSupportedNetworkInstances([]string{"internet"})
+	h.associate(t)
+
+	ueIP := netip.MustParseAddr("10.45.0.2")
+	sgwIP := netip.MustParseAddr("127.0.0.9")
+	resp := establish(t, h, 0xC0FFEE,
+		[]*ie.IE{uplinkPDR(), downlinkPDR(ueIP)},
+		[]*ie.IE{uplinkFARWithNI("roaming"), downlinkFARWithOHC(0x11223344, sgwIP)})
+
+	cause, _ := resp.Cause.CauseValue()
+	if cause != ie.CauseRuleCreationFailure {
+		t.Fatalf("cause = %d, want CauseRuleCreationFailure (%d)", cause, ie.CauseRuleCreationFailure)
+	}
+	if n := h.srv.SessionCount(); n != 0 {
+		t.Errorf("SessionCount() = %d, want 0 (rejected session must not be installed)", n)
 	}
 }
 

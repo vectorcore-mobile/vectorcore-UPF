@@ -36,3 +36,77 @@ func TestIpToU32InvalidAddr(t *testing.T) {
 		t.Errorf("ipToU32(invalid) = %#08x, want 0", got)
 	}
 }
+
+// TestDedupSGiTargets locks in the Phase 4 fix-up's core correctness
+// property without needing real interfaces or BPF attach (unavailable in
+// this sandbox — see docs/compliance/phase4-xdp-ebpf-dataplane.md): given
+// several configured SGi (network-instance, ifname) entries that may
+// resolve to overlapping or S5/S8-U-sharing ifindexes, the set of
+// interfaces XDP actually attaches to must be exactly the unique ifindexes
+// excluding S5/S8-U's — never fewer (a missed attach silently breaks
+// downlink for that Network Instance) and never more (a duplicate attach
+// on one ifindex fails outright).
+func TestDedupSGiTargets(t *testing.T) {
+	const s5uIfindex = uint32(2)
+
+	tests := []struct {
+		name    string
+		targets []sgiTarget
+		want    []sgiTarget
+	}{
+		{
+			name:    "single distinct interface",
+			targets: []sgiTarget{{name: "eth1", ifindex: 3}},
+			want:    []sgiTarget{{name: "eth1", ifindex: 3}},
+		},
+		{
+			name: "two APNs on two distinct VLANs — both must attach",
+			targets: []sgiTarget{
+				{name: "eth1.100", ifindex: 3},
+				{name: "eth1.200", ifindex: 4},
+			},
+			want: []sgiTarget{
+				{name: "eth1.100", ifindex: 3},
+				{name: "eth1.200", ifindex: 4},
+			},
+		},
+		{
+			name: "two APNs sharing one physical NIC — dedup to one attach",
+			targets: []sgiTarget{
+				{name: "eth1", ifindex: 3},
+				{name: "eth1", ifindex: 3},
+			},
+			want: []sgiTarget{{name: "eth1", ifindex: 3}},
+		},
+		{
+			name: "an SGi entry that shares the S5/S8-U ifindex is excluded entirely",
+			targets: []sgiTarget{
+				{name: "eth0", ifindex: s5uIfindex},
+				{name: "eth1", ifindex: 3},
+			},
+			want: []sgiTarget{{name: "eth1", ifindex: 3}},
+		},
+		{
+			name: "every SGi entry shares S5/S8-U — nothing left to attach",
+			targets: []sgiTarget{
+				{name: "eth0", ifindex: s5uIfindex},
+				{name: "eth0:1", ifindex: s5uIfindex},
+			},
+			want: nil,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := dedupSGiTargets(s5uIfindex, tt.targets)
+			if len(got) != len(tt.want) {
+				t.Fatalf("dedupSGiTargets() = %+v, want %+v", got, tt.want)
+			}
+			for i := range got {
+				if got[i] != tt.want[i] {
+					t.Errorf("dedupSGiTargets()[%d] = %+v, want %+v", i, got[i], tt.want[i])
+				}
+			}
+		})
+	}
+}

@@ -129,7 +129,16 @@ func main() {
 			logger.Error("SMF: failed to create APN IPv4 pool", "apn", a.Name, "cidr", a.IPv4Pool, "error", err)
 			os.Exit(1)
 		}
-		apns[a.Name] = &s5c.APN{Name: a.Name, Pool: pool}
+		dns := make([]netip.Addr, 0, len(a.DNS))
+		for _, d := range a.DNS {
+			// Config validation already guarantees each entry parses as
+			// a valid IPv4 address.
+			dns = append(dns, netip.MustParseAddr(d))
+		}
+		apns[a.Name] = &s5c.APN{
+			Name: a.Name, Pool: pool, NetworkInstance: a.NetworkInstanceOrName(),
+			DNS: dns, MTU: uint16(a.MTU),
+		}
 	}
 
 	// PFCP client toward the UPF (Stage A Phase 3) — replaces Phase 2's

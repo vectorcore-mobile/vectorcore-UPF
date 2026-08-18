@@ -110,6 +110,13 @@ func main() {
 		os.Exit(1)
 	}
 	pfcpSrv := pfcpserver.New(nodeIP, recoveryTS, logger.Logger)
+	// Network Instance validation (Stage A Phase 4 fix-up — see
+	// docs/compliance/phase4-xdp-ebpf-dataplane.md): reject a Session
+	// Establishment whose uplink FAR names a Network Instance this UPF has
+	// no local SGi interface configured for, regardless of whether
+	// AttachOnStart is true (an empty list here correctly disables this
+	// validation — see Server.supportsNetworkInstance's doc comment).
+	pfcpSrv.SetSupportedNetworkInstances(cfg.Dataplane.SGiNetworkInstances())
 
 	// XDP/eBPF dataplane (Stage A Phase 4). AttachOnStart=false lets the
 	// PFCP control plane run without a working dataplane — the config
@@ -119,10 +126,11 @@ func main() {
 	// rest of the UPF (PFCP, session state, API/metrics) usable there.
 	var dp *bpf.XDPDataplane
 	if cfg.Dataplane.AttachOnStart {
-		dp, err = bpf.NewWithMode(cfg.Dataplane.S5UIfname, cfg.Dataplane.SGiIfname, cfg.Dataplane.MapMaxEntries, cfg.Dataplane.DriverMode)
+		sgiIfnames := cfg.Dataplane.SGiIfnames()
+		dp, err = bpf.NewWithMode(cfg.Dataplane.S5UIfname, sgiIfnames, cfg.Dataplane.MapMaxEntries, cfg.Dataplane.DriverMode)
 		if err != nil {
 			logger.Error("UPF: XDP dataplane attach failed", "error", err,
-				"s5u_ifname", cfg.Dataplane.S5UIfname, "sgi_ifname", cfg.Dataplane.SGiIfname, "driver_mode", cfg.Dataplane.DriverMode)
+				"s5u_ifname", cfg.Dataplane.S5UIfname, "sgi_ifnames", sgiIfnames, "driver_mode", cfg.Dataplane.DriverMode)
 			os.Exit(1)
 		}
 		if err := dp.ConfigureConfig(cfg.Dataplane.UnknownTEID == "drop", cfg.Dataplane.QoS.Enabled, uint8(cfg.Dataplane.QoS.DSCP)); err != nil {
@@ -131,7 +139,7 @@ func main() {
 		}
 		pfcpSrv.SetCompiler(bpf.NewCompiler(dp, nodeIP, logger.Logger))
 		logger.Info("UPF: XDP dataplane attached",
-			"s5u_ifname", cfg.Dataplane.S5UIfname, "sgi_ifname", cfg.Dataplane.SGiIfname,
+			"s5u_ifname", cfg.Dataplane.S5UIfname, "sgi_ifnames", sgiIfnames,
 			"driver_mode", cfg.Dataplane.DriverMode, "shared_interface", dp.SharedInterface())
 	} else {
 		logger.Warn("UPF: dataplane.attach_on_start is false — PFCP sessions will be established with no fast-path dataplane behind them")

@@ -56,6 +56,7 @@ const (
 	TypeUEIPAddress                uint16 = 93 // "93 | UE IP Address | Extendable / Clause 8.2.62"
 	TypeOuterHeaderRemoval         uint16 = 95 // "95 | Outer Header Removal | Extendable / Clause 8.2.64"
 	TypeFARID                      uint16 = 108
+	TypeNetworkInstance            uint16 = 22 // Table 8.1.2-1: "22 | Network Instance | Variable Length / Clause 8.2.4"
 )
 
 // Cause values per TS 29.244 Rel-15 §8.2.1 Table 8.2.1-1, extracted from
@@ -599,6 +600,32 @@ func (i *IE) UEIPAddressValue() (netip.Addr, error) {
 // Rel-15 §8.2.64, type=95, 1-byte description.
 func NewOuterHeaderRemoval(desc uint8) *IE {
 	return &IE{Type: TypeOuterHeaderRemoval, Value: []byte{desc}}
+}
+
+// NewNetworkInstance builds a Network Instance IE per TS 29.244 Rel-15
+// §8.2.4 Figure 8.2.4-1: type=22, value = an OctetString "identifier which
+// uniquely identifies a particular Network instance (e.g. PDN instance) in
+// the UP function. It may be encoded as a Domain Name or an Access Point
+// Name (APN) as per clause 9.1 of 3GPP TS 23.003" — this project uses the
+// APN name verbatim. Used O(ptional) in both a PDI (Table 7.5.2.2-2, "to
+// match for the incoming packet") and a FAR's Forwarding Parameters
+// (Table 7.5.2.3-2, "towards which to send the outgoing packet") — this
+// codebase only sets it on the uplink FAR's Forwarding Parameters (see
+// internal/smf/dataplane.PFCPProvisioner), since that is what lets the UPF
+// resolve which local SGi interface a session's uplink traffic egresses
+// through (see docs/compliance/phase4-xdp-ebpf-dataplane.md's fix-up
+// addendum).
+func NewNetworkInstance(name string) *IE {
+	return &IE{Type: TypeNetworkInstance, Value: []byte(name)}
+}
+
+// NetworkInstanceValue extracts the identifier string from a Network
+// Instance IE.
+func (i *IE) NetworkInstanceValue() (string, error) {
+	if i.Type != TypeNetworkInstance {
+		return "", fmt.Errorf("IE type %d is not Network Instance (%d)", i.Type, TypeNetworkInstance)
+	}
+	return string(i.Value), nil
 }
 
 // ── Grouped IE constructors ──────────────────────────────────────────────

@@ -195,7 +195,22 @@ func NewRATType(ratType uint8) *IE { return &IE{Type: TypeRATType, Value: []byte
 // Table 8.57-1), no bit masking.
 func NewAPNRestriction(value uint8) *IE { return &IE{Type: TypeAPNRestriction, Value: []byte{value}} }
 
+// NewPCO wraps a PCO container's already-encoded bytes (see
+// internal/gtpv2/pco) in the GTPv2-C PCO IE per TS 29.274 Rel-15 §8.13:
+// "The sending entity copies the value part of the PCO into the Value
+// field of the PCO IE." No further framing is added here.
+func NewPCO(containerBytes []byte) *IE { return &IE{Type: TypePCO, Value: containerBytes} }
+
 // ── Decoders ────────────────────────────────────────────────────────────
+
+// PCOValue returns the raw PCO container bytes (see internal/gtpv2/pco for
+// parsing them) per TS 29.274 Rel-15 §8.13.
+func (i *IE) PCOValue() ([]byte, error) {
+	if i.Type != TypePCO {
+		return nil, fmt.Errorf("IE type %d is not PCO", i.Type)
+	}
+	return i.Value, nil
+}
 
 func (i *IE) IMSIValue() (string, error) {
 	if i.Type != TypeIMSI {

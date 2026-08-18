@@ -37,6 +37,39 @@ type APNConfig struct {
 	// IPv4Pool is a CIDR (e.g. "10.45.0.0/16") the SMF allocates UE IPv4
 	// addresses from for sessions on this APN.
 	IPv4Pool string `yaml:"ipv4_pool"`
+	// NetworkInstance is the PFCP Network Instance identifier (TS 29.244
+	// Rel-15 §8.2.4) sent to the UPF so it can resolve which local SGi
+	// interface this APN's traffic uses — see the Phase 4 fix-up addendum
+	// in docs/compliance/phase4-xdp-ebpf-dataplane.md. Not a Linux
+	// interface name: the SMF may run on a different host than the UPF,
+	// which owns that mapping in its own upf.yaml. Defaults to Name if
+	// empty (NetworkInstance() resolves this).
+	NetworkInstance string `yaml:"network_instance"`
+	// DNS is this APN's DNS server IPv4 address list (primary first,
+	// optionally a second), offered in the response PCO container per TS
+	// 24.008 §10.5.6.3.1 container ID 0x000D ("DNS Server IPv4 Address")
+	// when the UE's request PCO contains the corresponding Request
+	// container (0x000D, "DNS Server IPv4 Address Request") — Stage A
+	// Phase 5. Optional: an APN with no DNS configured simply omits the
+	// container from the response (see internal/gtpv2/pco).
+	DNS []string `yaml:"dns"`
+	// MTU is this APN's IPv4 link MTU in octets, offered in the response
+	// PCO container per TS 24.008 §10.5.6.3.1 container ID 0x0010 ("IPv4
+	// Link MTU") when requested (0x0010, "IPv4 Link MTU Request") — Stage
+	// A Phase 5. 0 (default) means "not offered" — the spec places no
+	// numeric range on this field; this project rejects an implausible
+	// configured value (see validate()) as a config-sanity check, not a
+	// spec requirement.
+	MTU int `yaml:"mtu"`
+}
+
+// NetworkInstance returns the APN's Network Instance identifier, defaulting
+// to Name when network_instance is not set in config.
+func (a APNConfig) NetworkInstanceOrName() string {
+	if a.NetworkInstance != "" {
+		return a.NetworkInstance
+	}
+	return a.Name
 }
 
 // PFCPConfig configures the SMF's PFCP client toward the UPF (Stage A
@@ -208,6 +241,19 @@ func (c *Config) validate() error {
 		seen[apn.Name] = struct{}{}
 		if _, err := netip.ParsePrefix(apn.IPv4Pool); err != nil {
 			return fmt.Errorf("apns: %q ipv4_pool %q: %w", apn.Name, apn.IPv4Pool, err)
+		}
+		if len(apn.DNS) > 2 {
+			return fmt.Errorf("apns: %q dns: at most 2 servers supported this phase, got %d", apn.Name, len(apn.DNS))
+		}
+		for _, d := range apn.DNS {
+			if addr, err := netip.ParseAddr(d); err != nil || !addr.Is4() {
+				return fmt.Errorf("apns: %q dns entry %q must be a valid IPv4 address", apn.Name, d)
+			}
+		}
+		// 68 = RFC 791's minimum IPv4 MTU; 65535 = the TS 24.008 field's
+		// 2-octet ceiling. Not spec-mandated bounds, just config sanity.
+		if apn.MTU != 0 && (apn.MTU < 68 || apn.MTU > 65535) {
+			return fmt.Errorf("apns: %q mtu %d must be 0 (unset) or in range 68-65535", apn.Name, apn.MTU)
 		}
 	}
 	if c.PFCP.Listen == "" {

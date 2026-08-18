@@ -43,6 +43,14 @@ type FAR struct {
 	OHCDesc       uint16
 	OHCTEID       uint32
 	OHCIPv4       netip.Addr
+	// NetworkInstance is the Forwarding Parameters' optional Network
+	// Instance (TS 29.244 Rel-15 §8.2.4/Table 7.5.2.3-2), empty if absent.
+	// This UPF uses it only to pick a local SGi interface (see
+	// handleSessionEstablishment's validation against
+	// s.supportedNetworkInstances) — it is not forwarded into any BPF map
+	// entry (see internal/dataplane/bpf.Compiler's doc comment on why
+	// uplink egress needs no stored interface identifier).
+	NetworkInstance string
 }
 
 // Session is one PFCP session's full state, keyed by this UPF's own SEID
@@ -71,6 +79,15 @@ type Server struct {
 	sessions   map[uint64]*Session // by UP-SEID
 
 	compiler DataplaneCompiler // nil until SetCompiler is called (Stage A Phase 4)
+
+	// supportedNetworkInstances is this UPF's local set of Network
+	// Instance identifiers it has an SGi interface configured for (Stage A
+	// Phase 4 fix-up — see docs/compliance/phase4-xdp-ebpf-dataplane.md).
+	// Empty means "no local SGi interface config at all" (e.g. dataplane
+	// disabled), in which case Network Instance is not validated — PFCP
+	// sessions still establish with no fast path behind them, matching
+	// this project's existing attach_on_start=false behavior.
+	supportedNetworkInstances map[string]struct{}
 }
 
 // DataplaneCompiler is the seam between this PFCP server's authoritative
@@ -100,6 +117,43 @@ type DataplaneCompiler interface {
 // call once at startup (not safe for concurrent use with itself).
 func (s *Server) SetCompiler(c DataplaneCompiler) {
 	s.compiler = c
+}
+
+// SetSupportedNetworkInstances installs the set of Network Instance
+// identifiers this UPF has a local SGi interface configured for (Stage A
+// Phase 4 fix-up). Safe to call at any time, including concurrently with
+// in-flight PFCP traffic (guarded by s.mu, the same lock protecting
+// s.sessions/s.associated) — unlike SetCompiler, which relies on the
+// caller's ordering discipline (see main.go: called before Serve starts),
+// this one does not assume that, because a test harness or future caller
+// changing that ordering would otherwise reintroduce exactly the
+// unsynchronized-map-write race this fix-up's own test suite caught. An
+// empty or unset list means Network Instance is not validated at all (see
+// supportsNetworkInstance).
+func (s *Server) SetSupportedNetworkInstances(names []string) {
+	m := make(map[string]struct{}, len(names))
+	for _, n := range names {
+		m[n] = struct{}{}
+	}
+	s.mu.Lock()
+	s.supportedNetworkInstances = m
+	s.mu.Unlock()
+}
+
+// supportsNetworkInstance reports whether ni is acceptable: empty (FAR
+// didn't specify one), no local SGi config to validate against at all
+// (dataplane disabled), or explicitly configured.
+func (s *Server) supportsNetworkInstance(ni string) bool {
+	if ni == "" {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.supportedNetworkInstances) == 0 {
+		return true
+	}
+	_, ok := s.supportedNetworkInstances[ni]
+	return ok
 }
 
 // New creates a PFCP server. nodeIP is this UPF's Node ID address, also
@@ -285,6 +339,19 @@ func (s *Server) handleSessionEstablishment(conn *transport.Conn, addr *net.UDPA
 			fail(ie.CauseMandatoryIEIncorrect)
 			return
 		}
+		if !s.supportsNetworkInstance(far.NetworkInstance) {
+			// This FAR names a Network Instance (APN) this UPF has no
+			// local SGi interface configured for — reject rather than
+			// silently install a FAR whose traffic could never egress
+			// correctly. Cause 73 (Rule creation/modification Failure,
+			// TS 29.244 Rel-15 Table 8.2.1-1) fits: the rule as specified
+			// cannot be created, not a malformed-IE case (Network
+			// Instance is O and well-formed here).
+			s.log.Warn("PFCP: Session Establishment rejected — unsupported Network Instance",
+				"from", addr, "far_id", far.ID, "network_instance", far.NetworkInstance)
+			fail(ie.CauseRuleCreationFailure)
+			return
+		}
 		sess.FARs[far.ID] = far
 	}
 
@@ -451,6 +518,13 @@ func buildFARFromCreateFAR(cfar *ie.IE) (*FAR, error) {
 			far.OHCDesc = ohc.Description
 			far.OHCTEID = ohc.TEID
 			far.OHCIPv4 = ohc.IPv4
+		}
+		if niIE := ie.Find(fpChildren, ie.TypeNetworkInstance); niIE != nil {
+			ni, err := niIE.NetworkInstanceValue()
+			if err != nil {
+				return nil, fmt.Errorf("Network Instance: %w", err)
+			}
+			far.NetworkInstance = ni
 		}
 	}
 	return far, nil
