@@ -22,8 +22,11 @@ type XdpUpfGtpuUpfConfig struct {
 }
 
 type XdpUpfGtpuUpfDlKey struct {
-	_    structs.HostLayout
-	UeIp uint32
+	_          structs.HostLayout
+	UeIp       uint32
+	RemotePort uint16
+	Protocol   uint8
+	Pad        uint8
 }
 
 type XdpUpfGtpuUpfDlValue struct {
@@ -34,6 +37,21 @@ type XdpUpfGtpuUpfDlValue struct {
 	SgwIp     uint32
 	LocalIp   uint32
 	CounterId uint32
+	_         [4]byte
+	Qer       struct {
+		_           structs.HostLayout
+		GateOpen    uint8
+		DscpEnabled uint8
+		DscpValue   uint8
+		Pad         uint8
+		MbrKbps     uint32
+		TbTokens    uint64
+		TbLastNs    uint64
+	}
+	InnerDscpEnabled uint8
+	InnerDscpValue   uint8
+	Pad2             [2]uint8
+	_                [4]byte
 }
 
 type XdpUpfGtpuUpfRuleStats struct {
@@ -53,6 +71,17 @@ type XdpUpfGtpuUpfUlValue struct {
 	Pad       [3]uint8
 	UeIp      uint32
 	CounterId uint32
+	_         [4]byte
+	Qer       struct {
+		_           structs.HostLayout
+		GateOpen    uint8
+		DscpEnabled uint8
+		DscpValue   uint8
+		Pad         uint8
+		MbrKbps     uint32
+		TbTokens    uint64
+		TbLastNs    uint64
+	}
 }
 
 // LoadXdpUpfGtpu returns the embedded CollectionSpec for XdpUpfGtpu.

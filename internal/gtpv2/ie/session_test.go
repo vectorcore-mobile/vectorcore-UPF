@@ -74,6 +74,42 @@ func TestFTEIDWire_V4(t *testing.T) {
 	}
 }
 
+// TestFTEIDWire_S2b (Stage D Phase 11) proves the new S2b Interface Type
+// values (TS 29.274 Rel-15 §8.22, quoted in session.go's own constant
+// block) encode correctly on the wire — same golden-byte pattern as
+// TestFTEIDWire_V4, C6/C14.
+func TestFTEIDWire_S2b(t *testing.T) {
+	addr := netip.MustParseAddr("198.51.100.7")
+	cases := []struct {
+		name    string
+		iftype  uint8
+		instify uint8
+	}{
+		{"ePDG GTP-C", ie.IFTypeS2BePDGGTPC, 0},
+		{"ePDG GTP-U", ie.IFTypeS2BePDGGTPU, 2},
+		{"PGW GTP-C", ie.IFTypeS2BPGWGTPC, 1},
+		{"PGW GTP-U", ie.IFTypeS2BPGWGTPU, 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := ie.NewFTEID(tc.instify, tc.iftype, 0xAABBCCDD, addr)
+			got := f.Marshal()
+			want := []byte{
+				ie.TypeFTEID, 0x00, 0x09, tc.instify,
+				0x80 | tc.iftype, 0xAA, 0xBB, 0xCC, 0xDD,
+				198, 51, 100, 7,
+			}
+			if string(got) != string(want) {
+				t.Fatalf("F-TEID wire = % X, want % X", got, want)
+			}
+			v, err := f.FTEIDValue()
+			if err != nil || v.IntfType != tc.iftype {
+				t.Fatalf("FTEIDValue: %+v, %v, want IntfType=%d", v, err, tc.iftype)
+			}
+		})
+	}
+}
+
 func TestFTEIDValue_RejectsShortV4(t *testing.T) {
 	// V4 bit set but only 5 value bytes present (no IPv4 octets) must be
 	// rejected, not read out-of-bounds or silently zero-filled.

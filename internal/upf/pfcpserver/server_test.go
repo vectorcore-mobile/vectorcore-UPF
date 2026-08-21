@@ -127,9 +127,15 @@ func downlinkFARWithOHC(sgwTEID uint32, sgwIP netip.Addr) *ie.IE {
 
 func establish(t *testing.T, h *testHarness, cpSEID uint64, pdrs, fars []*ie.IE) *message.SessionEstablishmentResponse {
 	t.Helper()
+	return establishWithQERs(t, h, cpSEID, pdrs, fars, nil)
+}
+
+// establishWithQERs is establish plus Create QERs (Stage B Phase 7).
+func establishWithQERs(t *testing.T, h *testHarness, cpSEID uint64, pdrs, fars, qers []*ie.IE) *message.SessionEstablishmentResponse {
+	t.Helper()
 	nodeID := ie.NewNodeIDIPv4(netip.MustParseAddr("127.0.0.1"))
 	cpFSEID := ie.NewFSEID(cpSEID, netip.MustParseAddr("127.0.0.1"))
-	raw, err := message.MarshalSessionEstablishmentRequest(h.client.AllocSeq(), nodeID, cpFSEID, pdrs, fars)
+	raw, err := message.MarshalSessionEstablishmentRequest(h.client.AllocSeq(), nodeID, cpFSEID, pdrs, fars, qers, nil)
 	if err != nil {
 		t.Fatalf("MarshalSessionEstablishmentRequest: %v", err)
 	}
@@ -139,6 +145,14 @@ func establish(t *testing.T, h *testHarness, cpSEID uint64, pdrs, fars []*ie.IE)
 		t.Fatalf("ParseSessionEstablishmentResponse: %v", err)
 	}
 	return resp
+}
+
+// qerWithMBR builds a Create QER (Stage B Phase 7) with QER ID, Gate
+// Status (both open), and MBR.
+func qerWithMBR(id uint32, mbrUL, mbrDL uint64) *ie.IE {
+	return ie.NewCreateQER(ie.NewQERID(id),
+		ie.NewGateStatus(ie.GateStatus{UL: ie.GateOpen, DL: ie.GateOpen}),
+		ie.NewMBR(ie.BitRate{UL: mbrUL, DL: mbrDL}))
 }
 
 // ── Session Establishment ────────────────────────────────────────────────
@@ -211,6 +225,105 @@ func TestSessionEstablishment_Success(t *testing.T) {
 	far2 := sess.FARs[2]
 	if far2.ApplyAction != ie.ApplyActionFORW || !far2.HasOHC || far2.OHCTEID != 0x11223344 || far2.OHCIPv4 != sgwIP {
 		t.Fatalf("downlink FAR state = %+v, want OHC TEID=0x11223344 IP=%v", far2, sgwIP)
+	}
+}
+
+// ── QER (Stage B Phase 7) ────────────────────────────────────────────────
+
+// TestSessionEstablishment_WithQER_Success verifies a Create QER is
+// parsed, stored, and correctly deep-copied into the compiler/checkpoint
+// snapshot (via copySession, exercised indirectly through Session()).
+func TestSessionEstablishment_WithQER_Success(t *testing.T) {
+	h := newHarness(t)
+	h.associate(t)
+
+	ueIP := netip.MustParseAddr("10.45.0.2")
+	sgwIP := netip.MustParseAddr("127.0.0.9")
+	pdrs := []*ie.IE{
+		ie.NewCreatePDR(ie.NewPDRID(1), ie.NewPrecedence(100),
+			ie.NewPDI(ie.NewSourceInterface(ie.InterfaceAccess), ie.NewFTEIDChoose()),
+			ie.NewOuterHeaderRemoval(ie.OHRDescGTPUUDPIPv4), ie.NewFARID(1), ie.NewQERID(7)),
+		downlinkPDR(ueIP),
+	}
+	resp := establishWithQERs(t, h, 0xC0FFEE, pdrs,
+		[]*ie.IE{uplinkFAR(), downlinkFARWithOHC(0x11223344, sgwIP)},
+		[]*ie.IE{qerWithMBR(7, 1000, 2000)})
+
+	cause, _ := resp.Cause.CauseValue()
+	if cause != ie.CauseRequestAccepted {
+		t.Fatalf("cause = %d, want accepted", cause)
+	}
+	upFSEID, _ := resp.UPFSEID.FSEIDValue()
+
+	sess, ok := h.srv.Session(upFSEID.SEID)
+	if !ok {
+		t.Fatalf("no server-side session for UP-SEID %d", upFSEID.SEID)
+	}
+	if len(sess.QERs) != 1 {
+		t.Fatalf("QERs = %d, want 1", len(sess.QERs))
+	}
+	qer := sess.QERs[7]
+	if qer == nil {
+		t.Fatal("QER ID 7 not found")
+	}
+	if qer.Gate.UL != ie.GateOpen || qer.Gate.DL != ie.GateOpen {
+		t.Errorf("qer.Gate = %+v, want both OPEN", qer.Gate)
+	}
+	if !qer.HasMBR || qer.MBR.UL != 1000 || qer.MBR.DL != 2000 {
+		t.Errorf("qer.MBR = %+v HasMBR=%v, want {1000 2000} true", qer.MBR, qer.HasMBR)
+	}
+	if pdr1 := sess.PDRs[1]; pdr1.QERID != 7 {
+		t.Errorf("PDR 1 QERID = %d, want 7", pdr1.QERID)
+	}
+}
+
+// TestSessionEstablishment_RejectsMalformedCreateQER verifies Table
+// 7.5.2.5-1's mandatory QER ID/Gate Status are enforced (C1).
+func TestSessionEstablishment_RejectsMalformedCreateQER(t *testing.T) {
+	h := newHarness(t)
+	h.associate(t)
+	ueIP := netip.MustParseAddr("10.45.0.2")
+
+	cases := []struct {
+		name string
+		qer  *ie.IE
+	}{
+		{"missing QER ID", ie.NewCreateQER(ie.NewGateStatus(ie.GateStatus{UL: ie.GateOpen, DL: ie.GateOpen}))},
+		{"missing Gate Status", ie.NewCreateQER(ie.NewQERID(1))},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			resp := establishWithQERs(t, h, 0xC0FFEE,
+				[]*ie.IE{uplinkPDR(), downlinkPDR(ueIP)},
+				[]*ie.IE{uplinkFAR(), downlinkFARWithOHC(0x11223344, netip.MustParseAddr("127.0.0.9"))},
+				[]*ie.IE{c.qer})
+			cause, _ := resp.Cause.CauseValue()
+			if cause != ie.CauseMandatoryIEIncorrect {
+				t.Fatalf("cause = %d, want %d (Mandatory IE incorrect)", cause, ie.CauseMandatoryIEIncorrect)
+			}
+		})
+	}
+}
+
+// TestSessionEstablishment_NoQER verifies a session with no Create QER at
+// all (C per Table 7.5.2.1-1 — never mandatory) still establishes
+// successfully, matching every pre-Phase-7 test in this file that doesn't
+// pass any QERs.
+func TestSessionEstablishment_NoQER(t *testing.T) {
+	h := newHarness(t)
+	h.associate(t)
+	ueIP := netip.MustParseAddr("10.45.0.2")
+	resp := establish(t, h, 0xC0FFEE,
+		[]*ie.IE{uplinkPDR(), downlinkPDR(ueIP)},
+		[]*ie.IE{uplinkFAR(), downlinkFARWithOHC(0x11223344, netip.MustParseAddr("127.0.0.9"))})
+	cause, _ := resp.Cause.CauseValue()
+	if cause != ie.CauseRequestAccepted {
+		t.Fatalf("cause = %d, want accepted (Create QER is C, not M)", cause)
+	}
+	upFSEID, _ := resp.UPFSEID.FSEIDValue()
+	sess, _ := h.srv.Session(upFSEID.SEID)
+	if len(sess.QERs) != 0 {
+		t.Fatalf("QERs = %d, want 0", len(sess.QERs))
 	}
 }
 
@@ -394,6 +507,73 @@ func TestSessionModification_UpdatesFARState(t *testing.T) {
 	}
 }
 
+// TestSessionModification_UpdatesQERState (Stage C Phase 9b) proves
+// Update QER's partial-update contract: only the field actually present
+// (MBR) changes; Gate Status, set at establishment and never mentioned in
+// the Update QER, must survive untouched — "The UP function shall
+// continue to behave according to the values previously received for IEs
+// not present" (Table 7.5.4.5-1's NOTE 1).
+func TestSessionModification_UpdatesQERState(t *testing.T) {
+	h := newHarness(t)
+	h.associate(t)
+
+	createQER := ie.NewCreateQER(ie.NewQERID(1),
+		ie.NewGateStatus(ie.GateStatus{UL: ie.GateOpen, DL: ie.GateClosed}),
+		ie.NewMBR(ie.BitRate{UL: 1000, DL: 2000}))
+	resp := establishWithQERs(t, h, 1, []*ie.IE{uplinkPDR()}, []*ie.IE{uplinkFAR()}, []*ie.IE{createQER})
+	upFSEID, _ := resp.UPFSEID.FSEIDValue()
+
+	sess, _ := h.srv.Session(upFSEID.SEID)
+	if sess.QERs[1].Gate.UL != ie.GateOpen || sess.QERs[1].Gate.DL != ie.GateClosed || sess.QERs[1].MBR.UL != 1000 {
+		t.Fatalf("precondition failed: QER 1 = %+v", sess.QERs[1])
+	}
+
+	updateQER := ie.NewUpdateQER(ie.NewQERID(1), ie.NewMBR(ie.BitRate{UL: 5000, DL: 8000}))
+	raw, err := message.MarshalSessionModificationRequestFull(h.client.AllocSeq(), upFSEID.SEID,
+		message.SessionModificationRequestParams{UpdateQERs: []*ie.IE{updateQER}})
+	if err != nil {
+		t.Fatalf("MarshalSessionModificationRequestFull: %v", err)
+	}
+	respRaw := h.sendRaw(t, raw)
+	modResp, err := message.ParseSessionModificationResponse(respRaw)
+	if err != nil {
+		t.Fatalf("ParseSessionModificationResponse: %v", err)
+	}
+	cause, _ := modResp.Cause.CauseValue()
+	if cause != ie.CauseRequestAccepted {
+		t.Fatalf("modification cause = %d, want accepted", cause)
+	}
+
+	sess, _ = h.srv.Session(upFSEID.SEID)
+	qer := sess.QERs[1]
+	if qer.MBR.UL != 5000 || qer.MBR.DL != 8000 {
+		t.Fatalf("QER 1 MBR after Update QER = %+v, want {UL:5000 DL:8000}", qer.MBR)
+	}
+	if qer.Gate.UL != ie.GateOpen || qer.Gate.DL != ie.GateClosed {
+		t.Fatalf("QER 1 Gate Status changed by an Update QER that never mentioned it: %+v, want unchanged {UL:Open DL:Closed}", qer.Gate)
+	}
+}
+
+func TestSessionModification_UnknownQERID(t *testing.T) {
+	h := newHarness(t)
+	h.associate(t)
+	resp := establish(t, h, 1, []*ie.IE{uplinkPDR()}, []*ie.IE{uplinkFAR()})
+	upFSEID, _ := resp.UPFSEID.FSEIDValue()
+
+	updateQER := ie.NewUpdateQER(ie.NewQERID(99), ie.NewMBR(ie.BitRate{UL: 1000, DL: 1000}))
+	raw, _ := message.MarshalSessionModificationRequestFull(h.client.AllocSeq(), upFSEID.SEID,
+		message.SessionModificationRequestParams{UpdateQERs: []*ie.IE{updateQER}})
+	respRaw := h.sendRaw(t, raw)
+	modResp, err := message.ParseSessionModificationResponse(respRaw)
+	if err != nil {
+		t.Fatalf("ParseSessionModificationResponse: %v", err)
+	}
+	cause, _ := modResp.Cause.CauseValue()
+	if cause != ie.CauseMandatoryIEIncorrect {
+		t.Fatalf("cause = %d, want %d (unknown QER ID)", cause, ie.CauseMandatoryIEIncorrect)
+	}
+}
+
 func TestSessionModification_UnknownFARID(t *testing.T) {
 	h := newHarness(t)
 	h.associate(t)
@@ -434,6 +614,165 @@ func TestSessionModification_UnknownSEID(t *testing.T) {
 	// message shall be then set to '0'" for the unknown-SEID case.
 	if resp.SEID != 0 {
 		t.Fatalf("response header SEID = %d, want 0 (§7.2.2.4.2)", resp.SEID)
+	}
+}
+
+// TestSessionModification_CreatePDRFARQER_DedicatedBearer (Stage B Phase
+// 8) exercises the exact path that deadlocked once during this phase's
+// own live smoke testing: a Create FAR carrying a Network Instance,
+// submitted via Session Modification (not Establishment) — Network
+// Instance validation (supportsNetworkInstance) itself takes s.mu, and
+// handleSessionModification originally held s.mu across the whole
+// Create-FAR loop, self-deadlocking. h.sendRaw's 2-second Send timeout
+// means a regression here fails this test outright rather than hanging
+// the whole suite.
+func TestSessionModification_CreatePDRFARQER_DedicatedBearer(t *testing.T) {
+	h := newHarness(t)
+	h.srv.SetSupportedNetworkInstances([]string{"internet"})
+	h.associate(t)
+
+	resp := establish(t, h, 1, []*ie.IE{uplinkPDR(), downlinkPDR(netip.MustParseAddr("10.45.0.2"))},
+		[]*ie.IE{uplinkFARWithNI("internet"), downlinkFARWithOHC(0x11223344, netip.MustParseAddr("127.0.0.9"))})
+	cause, _ := resp.Cause.CauseValue()
+	if cause != ie.CauseRequestAccepted {
+		t.Fatalf("establish cause = %d, want accepted", cause)
+	}
+	upFSEID, _ := resp.UPFSEID.FSEIDValue()
+
+	dedicatedUL := ie.NewCreatePDR(ie.NewPDRID(3), ie.NewPrecedence(100),
+		ie.NewPDI(ie.NewSourceInterface(ie.InterfaceAccess), ie.NewFTEIDChoose()),
+		ie.NewOuterHeaderRemoval(ie.OHRDescGTPUUDPIPv4), ie.NewFARID(3), ie.NewQERID(2))
+	dedicatedDL := ie.NewCreatePDR(ie.NewPDRID(4), ie.NewPrecedence(50),
+		ie.NewPDI(ie.NewSourceInterface(ie.InterfaceCore), ie.NewUEIPAddressDest(netip.MustParseAddr("10.45.0.2"))),
+		ie.NewFARID(4), ie.NewQERID(2))
+	dedicatedFARUL := ie.NewCreateFAR(ie.NewFARID(3), ie.NewApplyAction(ie.ApplyActionFORW),
+		ie.NewForwardingParameters(ie.NewDestinationInterface(ie.InterfaceCore), ie.NewNetworkInstance("internet")))
+	dedicatedFARDL := ie.NewCreateFAR(ie.NewFARID(4), ie.NewApplyAction(ie.ApplyActionDROP))
+	dedicatedQER := ie.NewCreateQER(ie.NewQERID(2),
+		ie.NewGateStatus(ie.GateStatus{UL: ie.GateOpen, DL: ie.GateOpen}),
+		ie.NewMBR(ie.BitRate{UL: 64, DL: 64}), ie.NewGBR(ie.BitRate{UL: 64, DL: 64}))
+
+	raw, err := message.MarshalSessionModificationRequestFull(h.client.AllocSeq(), upFSEID.SEID, message.SessionModificationRequestParams{
+		CreatePDRs: []*ie.IE{dedicatedUL, dedicatedDL},
+		CreateFARs: []*ie.IE{dedicatedFARUL, dedicatedFARDL},
+		CreateQERs: []*ie.IE{dedicatedQER},
+	})
+	if err != nil {
+		t.Fatalf("MarshalSessionModificationRequestFull: %v", err)
+	}
+	respRaw := h.sendRaw(t, raw)
+	modResp, err := message.ParseSessionModificationResponse(respRaw)
+	if err != nil {
+		t.Fatalf("ParseSessionModificationResponse: %v", err)
+	}
+	mc, _ := modResp.Cause.CauseValue()
+	if mc != ie.CauseRequestAccepted {
+		t.Fatalf("add-bearer cause = %d, want accepted", mc)
+	}
+	if len(modResp.CreatedPDRs) != 1 {
+		t.Fatalf("CreatedPDRs = %d, want 1 (only PDR 3 requested CHOOSE)", len(modResp.CreatedPDRs))
+	}
+
+	sess, ok := h.srv.Session(upFSEID.SEID)
+	if !ok {
+		t.Fatal("session not found after modification")
+	}
+	// establish() (via establishWithQERs(..., nil)) creates the default
+	// bearer's 2 PDRs/2 FARs with no QER — this session's only QER is the
+	// dedicated bearer's.
+	if len(sess.PDRs) != 4 || len(sess.FARs) != 4 || len(sess.QERs) != 1 {
+		t.Fatalf("session state after add: %d PDRs, %d FARs, %d QERs; want 4,4,1", len(sess.PDRs), len(sess.FARs), len(sess.QERs))
+	}
+	q := sess.QERs[2]
+	if q == nil || !q.HasMBR || !q.HasGBR || q.GBR.UL != 64 {
+		t.Fatalf("dedicated bearer QER = %+v, want HasMBR/HasGBR true, GBR.UL=64", q)
+	}
+
+	// Now remove it (Stage B Phase 8's Delete Bearer path) and confirm the
+	// session shrinks back to just the default bearer's 2/2/1.
+	rmRaw, err := message.MarshalSessionModificationRequestFull(h.client.AllocSeq(), upFSEID.SEID, message.SessionModificationRequestParams{
+		RemovePDRs: []*ie.IE{ie.NewRemovePDR(ie.NewPDRID(3)), ie.NewRemovePDR(ie.NewPDRID(4))},
+		RemoveFARs: []*ie.IE{ie.NewRemoveFAR(ie.NewFARID(3)), ie.NewRemoveFAR(ie.NewFARID(4))},
+		RemoveQERs: []*ie.IE{ie.NewRemoveQER(ie.NewQERID(2))},
+	})
+	if err != nil {
+		t.Fatalf("MarshalSessionModificationRequestFull (remove): %v", err)
+	}
+	rmRespRaw := h.sendRaw(t, rmRaw)
+	rmResp, err := message.ParseSessionModificationResponse(rmRespRaw)
+	if err != nil {
+		t.Fatalf("ParseSessionModificationResponse (remove): %v", err)
+	}
+	rc, _ := rmResp.Cause.CauseValue()
+	if rc != ie.CauseRequestAccepted {
+		t.Fatalf("remove-bearer cause = %d, want accepted", rc)
+	}
+	sess2, _ := h.srv.Session(upFSEID.SEID)
+	if len(sess2.PDRs) != 2 || len(sess2.FARs) != 2 || len(sess2.QERs) != 0 {
+		t.Fatalf("session state after remove: %d PDRs, %d FARs, %d QERs; want 2,2,0", len(sess2.PDRs), len(sess2.FARs), len(sess2.QERs))
+	}
+}
+
+// TestSessionModification_CreatePDR_WithSDFFilter is the downlink-
+// classification fix-up's core UPF-side regression: a dedicated bearer's
+// downlink PDR carrying an SDF Filter (TS 29.244 Table 7.5.2.2-2) in its
+// PDI must be stored on the resulting PDR (PDR.HasSDFFilter/SDFFilter),
+// while the default bearer's downlink PDR (no SDF Filter) stays
+// HasSDFFilter=false.
+func TestSessionModification_CreatePDR_WithSDFFilter(t *testing.T) {
+	h := newHarness(t)
+	h.srv.SetSupportedNetworkInstances([]string{"internet"})
+	h.associate(t)
+
+	resp := establish(t, h, 1, []*ie.IE{uplinkPDR(), downlinkPDR(netip.MustParseAddr("10.45.0.2"))},
+		[]*ie.IE{uplinkFARWithNI("internet"), downlinkFARWithOHC(0x11223344, netip.MustParseAddr("127.0.0.9"))})
+	cause, _ := resp.Cause.CauseValue()
+	if cause != ie.CauseRequestAccepted {
+		t.Fatalf("establish cause = %d, want accepted", cause)
+	}
+	upFSEID, _ := resp.UPFSEID.FSEIDValue()
+
+	dedicatedDL := ie.NewCreatePDR(ie.NewPDRID(4), ie.NewPrecedence(50),
+		ie.NewPDI(ie.NewSourceInterface(ie.InterfaceCore), ie.NewUEIPAddressDest(netip.MustParseAddr("10.45.0.2")),
+			ie.NewSDFFilter(ie.SDFFilter{Protocol: 17, RemotePort: 5060})),
+		ie.NewFARID(4), ie.NewQERID(2))
+	dedicatedFARDL := ie.NewCreateFAR(ie.NewFARID(4), ie.NewApplyAction(ie.ApplyActionDROP))
+	dedicatedQER := ie.NewCreateQER(ie.NewQERID(2), ie.NewGateStatus(ie.GateStatus{UL: ie.GateOpen, DL: ie.GateOpen}))
+
+	raw, err := message.MarshalSessionModificationRequestFull(h.client.AllocSeq(), upFSEID.SEID, message.SessionModificationRequestParams{
+		CreatePDRs: []*ie.IE{dedicatedDL},
+		CreateFARs: []*ie.IE{dedicatedFARDL},
+		CreateQERs: []*ie.IE{dedicatedQER},
+	})
+	if err != nil {
+		t.Fatalf("MarshalSessionModificationRequestFull: %v", err)
+	}
+	respRaw := h.sendRaw(t, raw)
+	modResp, err := message.ParseSessionModificationResponse(respRaw)
+	if err != nil {
+		t.Fatalf("ParseSessionModificationResponse: %v", err)
+	}
+	mc, _ := modResp.Cause.CauseValue()
+	if mc != ie.CauseRequestAccepted {
+		t.Fatalf("cause = %d, want accepted", mc)
+	}
+
+	sess, ok := h.srv.Session(upFSEID.SEID)
+	if !ok {
+		t.Fatal("session not found after modification")
+	}
+	dedicated := sess.PDRs[4]
+	if dedicated == nil || !dedicated.HasSDFFilter {
+		t.Fatalf("dedicated bearer's downlink PDR HasSDFFilter = %v, want true", dedicated != nil && dedicated.HasSDFFilter)
+	}
+	want := ie.SDFFilter{Protocol: 17, RemotePort: 5060}
+	if dedicated.SDFFilter != want {
+		t.Fatalf("dedicated bearer's downlink PDR SDFFilter = %+v, want %+v", dedicated.SDFFilter, want)
+	}
+
+	defaultDL := sess.PDRs[2]
+	if defaultDL == nil || defaultDL.HasSDFFilter {
+		t.Fatalf("default bearer's downlink PDR HasSDFFilter = %v, want false (no SDF Filter was sent for it)", defaultDL != nil && defaultDL.HasSDFFilter)
 	}
 }
 
@@ -701,5 +1040,42 @@ func TestConcurrentSessionOperations_Race(t *testing.T) {
 
 	if h.srv.SessionCount() != 0 {
 		t.Fatalf("SessionCount = %d after all workers deleted their sessions, want 0", h.srv.SessionCount())
+	}
+}
+
+func TestAll_ReturnsIndependentCopies(t *testing.T) {
+	h := newHarness(t)
+	h.associate(t)
+	ueIP := netip.MustParseAddr("10.45.0.2")
+	establish(t, h, 0xC0FFEE, []*ie.IE{uplinkPDR(), downlinkPDR(ueIP)}, []*ie.IE{uplinkFAR(), ie.NewCreateFAR(ie.NewFARID(2), ie.NewApplyAction(ie.ApplyActionDROP))})
+
+	all := h.srv.All()
+	if len(all) != 1 {
+		t.Fatalf("All = %d sessions, want 1", len(all))
+	}
+	// Mutating the returned copy must not affect server state.
+	for _, pdr := range all[0].PDRs {
+		pdr.Precedence = 999999
+	}
+	live, ok := h.srv.Session(all[0].UPSEID)
+	if !ok {
+		t.Fatal("session disappeared")
+	}
+	for id, pdr := range live.PDRs {
+		if pdr.Precedence == 999999 {
+			t.Fatalf("server-side PDR %d mutated via All() result", id)
+		}
+	}
+}
+
+func TestAssociatedPeers(t *testing.T) {
+	h := newHarness(t)
+	if peers := h.srv.AssociatedPeers(); len(peers) != 0 {
+		t.Fatalf("AssociatedPeers before association = %v, want empty", peers)
+	}
+	h.associate(t)
+	peers := h.srv.AssociatedPeers()
+	if len(peers) != 1 {
+		t.Fatalf("AssociatedPeers after association = %v, want exactly one peer", peers)
 	}
 }

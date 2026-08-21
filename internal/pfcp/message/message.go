@@ -25,6 +25,14 @@ const (
 	MsgTypeSessionModificationResponse  uint8 = 53 // Table 7.3-1: "53 | PFCP Session Modification Response"
 	MsgTypeSessionDeletionRequest       uint8 = 54 // Table 7.3-1: "54 | PFCP Session Deletion Request"
 	MsgTypeSessionDeletionResponse      uint8 = 55 // Table 7.3-1: "55 | PFCP Session Deletion Response"
+	// MsgTypeSessionReportRequest/Response (Stage C Phase 10) per Table
+	// 7.3-1: "56 | PFCP Session Report Request", "57 | PFCP Session Report
+	// Response" — extracted from docs/specs/29244-fa0.docx. UP-function-
+	// initiated (the UPF originates the request, the SMF responds) —
+	// direction-reversed from every other session-level message pair in
+	// this file.
+	MsgTypeSessionReportRequest  uint8 = 56
+	MsgTypeSessionReportResponse uint8 = 57
 )
 
 // ResponseTypeFor returns the response message type for a given request
@@ -42,6 +50,8 @@ func ResponseTypeFor(reqType uint8) (uint8, bool) {
 		return MsgTypeSessionModificationResponse, true
 	case MsgTypeSessionDeletionRequest:
 		return MsgTypeSessionDeletionResponse, true
+	case MsgTypeSessionReportRequest:
+		return MsgTypeSessionReportResponse, true
 	}
 	return 0, false
 }
@@ -60,6 +70,8 @@ func RequestTypeFor(respType uint8) (uint8, bool) {
 		return MsgTypeSessionModificationRequest, true
 	case MsgTypeSessionDeletionResponse:
 		return MsgTypeSessionDeletionRequest, true
+	case MsgTypeSessionReportResponse:
+		return MsgTypeSessionReportRequest, true
 	}
 	return 0, false
 }
@@ -380,6 +392,19 @@ type SessionEstablishmentRequest struct {
 	CPFSEID    *ie.IE   // M per Table 7.5.2.1-1 ("CP F-SEID")
 	CreatePDRs []*ie.IE // M, at least 1, per Table 7.5.2.1-1
 	CreateFARs []*ie.IE // M, at least 1, per Table 7.5.2.1-1
+	// CreateQERs is C per Table 7.5.2.1-1 (Stage B Phase 7): "This IE shall
+	// be present if a QoS enforcement or QoS marking action shall be
+	// applied to packets matching one or more PDR(s) of this PFCP
+	// session." May be empty/nil — a session with no QoS enforcement
+	// (e.g. a test double, or a future access type that opts out) is
+	// still a valid Session Establishment Request.
+	CreateQERs []*ie.IE
+	// CreateURRs is C per Table 7.5.2.1-1 (Stage C Phase 10): "This IE
+	// shall be present if the CP function requests the UP function to
+	// create a new URR" — a session with no usage-reporting/charging
+	// requirement (e.g. a test double) is still a valid Session
+	// Establishment Request without one.
+	CreateURRs []*ie.IE
 }
 
 // ParseSessionEstablishmentRequest decodes raw PFCP bytes.
@@ -403,6 +428,8 @@ func ParseSessionEstablishmentRequest(b []byte) (*SessionEstablishmentRequest, e
 		CPFSEID:    ie.Find(ies, ie.TypeFSEID),
 		CreatePDRs: ie.FindAll(ies, ie.TypeCreatePDR),
 		CreateFARs: ie.FindAll(ies, ie.TypeCreateFAR),
+		CreateQERs: ie.FindAll(ies, ie.TypeCreateQER),
+		CreateURRs: ie.FindAll(ies, ie.TypeCreateURR),
 	}
 	if req.NodeID == nil {
 		return nil, fmt.Errorf("SessionEstablishmentRequest: missing mandatory Node ID IE (Table 7.5.2.1-1)")
@@ -420,13 +447,17 @@ func ParseSessionEstablishmentRequest(b []byte) (*SessionEstablishmentRequest, e
 }
 
 // MarshalSessionEstablishmentRequest builds a Session Establishment
-// Request. Header SEID is always 0 per §7.2.2.4.2.
-func MarshalSessionEstablishmentRequest(seq uint32, nodeID, cpFSEID *ie.IE, createPDRs, createFARs []*ie.IE) ([]byte, error) {
+// Request. Header SEID is always 0 per §7.2.2.4.2. createQERs may be nil
+// (Create QER is C per Table 7.5.2.1-1, see SessionEstablishmentRequest's
+// doc comment).
+func MarshalSessionEstablishmentRequest(seq uint32, nodeID, cpFSEID *ie.IE, createPDRs, createFARs, createQERs, createURRs []*ie.IE) ([]byte, error) {
 	h := Header{Version: pfcpVersion, HasSEID: true, SEID: 0, MessageType: MsgTypeSessionEstablishmentRequest, SequenceNumber: seq}
-	ies := make([]*ie.IE, 0, 2+len(createPDRs)+len(createFARs))
+	ies := make([]*ie.IE, 0, 2+len(createPDRs)+len(createFARs)+len(createQERs)+len(createURRs))
 	ies = append(ies, nodeID, cpFSEID)
 	ies = append(ies, createPDRs...)
 	ies = append(ies, createFARs...)
+	ies = append(ies, createQERs...)
+	ies = append(ies, createURRs...)
 	return Marshal(h, ies)
 }
 
@@ -495,9 +526,33 @@ func MarshalSessionEstablishmentResponse(seq uint32, headerSEID uint64, cause ui
 // SessionModificationRequest is a parsed PFCP Session Modification
 // Request per TS 29.244 Rel-15 Table 7.5.4.1-1. All IEs are C — "Table
 // 7.5.4.1-1 has no M-IEs" (confirmed against docs/specs/29244-fa0.docx).
+// CreatePDRs/CreateFARs/CreateQERs and RemovePDRs/RemoveFARs/RemoveQERs
+// (Stage B Phase 8 — dedicated bearer add/remove) are additive to Phase
+// 3's original UpdateFARs-only scope: Table 7.5.4.1-1 lists all of these
+// as C, "This IE shall be present if the CP function requests the UP
+// function to create/remove a new/existing PDR/FAR/QER" (quoted per C18,
+// extracted from docs/specs/29244-fa0.docx). UpdateQERs (Stage C Phase
+// 9b — RAR-driven default-bearer QoS re-provisioning) is C per the same
+// table: "This IE shall be present if QER(s) previously created for the
+// PFCP session need to be modified."
 type SessionModificationRequest struct {
 	Header
 	UpdateFARs []*ie.IE
+	UpdateQERs []*ie.IE
+	CreatePDRs []*ie.IE
+	CreateFARs []*ie.IE
+	CreateQERs []*ie.IE
+	RemovePDRs []*ie.IE
+	RemoveFARs []*ie.IE
+	RemoveQERs []*ie.IE
+	// CreateURRs/UpdateURRs/RemoveURRs (Stage C Phase 10): all C per Table
+	// 7.5.4.1-1, same "present if the CP function requests create/modify/
+	// remove" condition text as the PDR/FAR/QER siblings above. UpdateURRs
+	// is how a Gy CCA-U's Granted-Service-Unit becomes a new PFCP Volume
+	// Quota on an existing URR.
+	CreateURRs []*ie.IE
+	UpdateURRs []*ie.IE
+	RemoveURRs []*ie.IE
 }
 
 // ParseSessionModificationRequest decodes raw PFCP bytes.
@@ -512,21 +567,81 @@ func ParseSessionModificationRequest(b []byte) (*SessionModificationRequest, err
 	if h.MessageType != MsgTypeSessionModificationRequest {
 		return nil, fmt.Errorf("SessionModificationRequest: wrong message type %d (want %d)", h.MessageType, MsgTypeSessionModificationRequest)
 	}
-	return &SessionModificationRequest{Header: h, UpdateFARs: ie.FindAll(ies, ie.TypeUpdateFAR)}, nil
+	return &SessionModificationRequest{
+		Header:     h,
+		UpdateFARs: ie.FindAll(ies, ie.TypeUpdateFAR),
+		UpdateQERs: ie.FindAll(ies, ie.TypeUpdateQER),
+		CreatePDRs: ie.FindAll(ies, ie.TypeCreatePDR),
+		CreateFARs: ie.FindAll(ies, ie.TypeCreateFAR),
+		CreateQERs: ie.FindAll(ies, ie.TypeCreateQER),
+		RemovePDRs: ie.FindAll(ies, ie.TypeRemovePDR),
+		RemoveFARs: ie.FindAll(ies, ie.TypeRemoveFAR),
+		RemoveQERs: ie.FindAll(ies, ie.TypeRemoveQER),
+		CreateURRs: ie.FindAll(ies, ie.TypeCreateURR),
+		UpdateURRs: ie.FindAll(ies, ie.TypeUpdateURR),
+		RemoveURRs: ie.FindAll(ies, ie.TypeRemoveURR),
+	}, nil
+}
+
+// SessionModificationRequestParams is the additive (Stage B Phase 8)
+// content of a Session Modification Request beyond Phase 3's
+// updateFARs-only scope.
+type SessionModificationRequestParams struct {
+	UpdateFARs []*ie.IE
+	UpdateQERs []*ie.IE
+	CreatePDRs []*ie.IE
+	CreateFARs []*ie.IE
+	CreateQERs []*ie.IE
+	RemovePDRs []*ie.IE
+	RemoveFARs []*ie.IE
+	RemoveQERs []*ie.IE
+	CreateURRs []*ie.IE
+	UpdateURRs []*ie.IE
+	RemoveURRs []*ie.IE
 }
 
 // MarshalSessionModificationRequest builds a Session Modification
-// Request. headerSEID is the UP-SEID assigned at establishment.
+// Request. headerSEID is the UP-SEID assigned at establishment. Kept as
+// the original updateFARs-only signature for Phase 3 callers (Modify
+// Bearer's eNB-TEID FAR update) — see
+// MarshalSessionModificationRequestFull for the Phase 8 superset.
 func MarshalSessionModificationRequest(seq uint32, headerSEID uint64, updateFARs []*ie.IE) ([]byte, error) {
 	h := Header{Version: pfcpVersion, HasSEID: true, SEID: headerSEID, MessageType: MsgTypeSessionModificationRequest, SequenceNumber: seq}
 	return Marshal(h, updateFARs)
 }
 
+// MarshalSessionModificationRequestFull builds a Session Modification
+// Request carrying any combination of Update/Create/Remove PDR/FAR/QER
+// (Stage B Phase 8 — dedicated bearer add via Create*, remove via
+// Remove*).
+func MarshalSessionModificationRequestFull(seq uint32, headerSEID uint64, p SessionModificationRequestParams) ([]byte, error) {
+	h := Header{Version: pfcpVersion, HasSEID: true, SEID: headerSEID, MessageType: MsgTypeSessionModificationRequest, SequenceNumber: seq}
+	var ies []*ie.IE
+	ies = append(ies, p.UpdateFARs...)
+	ies = append(ies, p.UpdateQERs...)
+	ies = append(ies, p.CreatePDRs...)
+	ies = append(ies, p.CreateFARs...)
+	ies = append(ies, p.CreateQERs...)
+	ies = append(ies, p.RemovePDRs...)
+	ies = append(ies, p.RemoveFARs...)
+	ies = append(ies, p.RemoveQERs...)
+	ies = append(ies, p.CreateURRs...)
+	ies = append(ies, p.UpdateURRs...)
+	ies = append(ies, p.RemoveURRs...)
+	return Marshal(h, ies)
+}
+
 // SessionModificationResponse is a parsed PFCP Session Modification
-// Response per TS 29.244 Rel-15 Table 7.5.5.1-1.
+// Response per TS 29.244 Rel-15 Table 7.5.5.1-1. CreatedPDRs (Stage B
+// Phase 8) is C: "This IE shall be present if the cause is set to
+// 'success', new PDR(s) were requested to be created and the UP function
+// was requested to allocate the local F-TEID for the PDR(s)" (quoted per
+// C18, extracted from docs/specs/29244-fa0.docx — same conditionality
+// pattern as SessionEstablishmentResponse.CreatedPDRs).
 type SessionModificationResponse struct {
 	Header
-	Cause *ie.IE // M per Table 7.5.5.1-1
+	Cause       *ie.IE   // M per Table 7.5.5.1-1
+	CreatedPDRs []*ie.IE // C per Table 7.5.5.1-1, quoted above
 }
 
 // ParseSessionModificationResponse decodes raw PFCP bytes.
@@ -541,17 +656,34 @@ func ParseSessionModificationResponse(b []byte) (*SessionModificationResponse, e
 	if h.MessageType != MsgTypeSessionModificationResponse {
 		return nil, fmt.Errorf("SessionModificationResponse: wrong message type %d (want %d)", h.MessageType, MsgTypeSessionModificationResponse)
 	}
-	resp := &SessionModificationResponse{Header: h, Cause: ie.Find(ies, ie.TypeCause)}
+	resp := &SessionModificationResponse{
+		Header:      h,
+		Cause:       ie.Find(ies, ie.TypeCause),
+		CreatedPDRs: ie.FindAll(ies, ie.TypeCreatedPDR),
+	}
 	if resp.Cause == nil {
 		return nil, fmt.Errorf("SessionModificationResponse: missing mandatory Cause IE (Table 7.5.5.1-1)")
 	}
 	return resp, nil
 }
 
-// MarshalSessionModificationResponse builds a Session Modification Response.
+// MarshalSessionModificationResponse builds a Session Modification
+// Response. createdPDRs may be nil (C — see SessionModificationResponse's
+// doc comment); kept variadic-free for the original Phase 3 no-arg
+// callers via MarshalSessionModificationResponseWithCreatedPDRs below.
 func MarshalSessionModificationResponse(seq uint32, headerSEID uint64, cause uint8) ([]byte, error) {
 	h := Header{Version: pfcpVersion, HasSEID: true, SEID: headerSEID, MessageType: MsgTypeSessionModificationResponse, SequenceNumber: seq}
 	return Marshal(h, []*ie.IE{ie.NewCause(cause)})
+}
+
+// MarshalSessionModificationResponseWithCreatedPDRs builds a Session
+// Modification Response that also reports newly allocated PDR F-TEIDs
+// (Stage B Phase 8 — the dedicated bearer's UPF-allocated uplink TEID).
+func MarshalSessionModificationResponseWithCreatedPDRs(seq uint32, headerSEID uint64, cause uint8, createdPDRs []*ie.IE) ([]byte, error) {
+	h := Header{Version: pfcpVersion, HasSEID: true, SEID: headerSEID, MessageType: MsgTypeSessionModificationResponse, SequenceNumber: seq}
+	ies := []*ie.IE{ie.NewCause(cause)}
+	ies = append(ies, createdPDRs...)
+	return Marshal(h, ies)
 }
 
 // SessionDeletionRequest is a PFCP Session Deletion Request per TS 29.244
@@ -612,5 +744,97 @@ func ParseSessionDeletionResponse(b []byte) (*SessionDeletionResponse, error) {
 // MarshalSessionDeletionResponse builds a Session Deletion Response.
 func MarshalSessionDeletionResponse(seq uint32, headerSEID uint64, cause uint8) ([]byte, error) {
 	h := Header{Version: pfcpVersion, HasSEID: true, SEID: headerSEID, MessageType: MsgTypeSessionDeletionResponse, SequenceNumber: seq}
+	return Marshal(h, []*ie.IE{ie.NewCause(cause)})
+}
+
+// SessionReportRequest is a parsed PFCP Session Report Request per TS
+// 29.244 Rel-15 Table 7.5.8-1 (Stage C Phase 10). Unlike every other
+// session-level message in this file, this one is UP-function-initiated:
+// the UPF sends it to report URR usage to the SMF, addressed with the
+// header SEID set to the CP's own F-SEID (internal/upf/pfcpserver.
+// Session.CPSEID) — the general PFCP rule that the header SEID identifies
+// the session at the *receiving* entity (§7.2.2.4.2), which here is the
+// SMF. Scope cut per internal/pfcp/ie/urr.go's package doc comment: this
+// project only ever sends Report Type=USAR with Usage Report(s); Downlink
+// Data Report and Error Indication Report (also C per Table 7.5.8-1) are
+// never produced or expected.
+type SessionReportRequest struct {
+	Header
+	ReportType   *ie.IE   // M per Table 7.5.8-1
+	UsageReports []*ie.IE // C per Table 7.5.8-1: "shall be present if the Report Type indicates a Usage Report"
+}
+
+// ParseSessionReportRequest decodes raw PFCP bytes.
+func ParseSessionReportRequest(b []byte) (*SessionReportRequest, error) {
+	h, ies, err := Parse(b)
+	if err != nil {
+		return nil, err
+	}
+	if !h.HasSEID {
+		return nil, fmt.Errorf("SessionReportRequest: S flag must be 1 for session-level messages (§7.2.2.4.1)")
+	}
+	if h.MessageType != MsgTypeSessionReportRequest {
+		return nil, fmt.Errorf("SessionReportRequest: wrong message type %d (want %d)", h.MessageType, MsgTypeSessionReportRequest)
+	}
+	req := &SessionReportRequest{
+		Header:       h,
+		ReportType:   ie.Find(ies, ie.TypeReportType),
+		UsageReports: ie.FindAll(ies, ie.TypeUsageReport),
+	}
+	if req.ReportType == nil {
+		return nil, fmt.Errorf("SessionReportRequest: missing mandatory Report Type IE (Table 7.5.8-1)")
+	}
+	// C11: C-IE required when Report Type indicates the corresponding
+	// report — this project only ever sets USAR, so a USAR-flagged
+	// request with no Usage Report IE is malformed.
+	if isUsar, _ := req.ReportType.ReportTypeIsUsageReport(); isUsar && len(req.UsageReports) == 0 {
+		return nil, fmt.Errorf("SessionReportRequest: Report Type indicates Usage Report but no Usage Report IE present (Table 7.5.8-1)")
+	}
+	return req, nil
+}
+
+// MarshalSessionReportRequest builds a Session Report Request. headerSEID
+// is the CP's own F-SEID for this session (Session.CPSEID).
+func MarshalSessionReportRequest(seq uint32, headerSEID uint64, reportType *ie.IE, usageReports []*ie.IE) ([]byte, error) {
+	h := Header{Version: pfcpVersion, HasSEID: true, SEID: headerSEID, MessageType: MsgTypeSessionReportRequest, SequenceNumber: seq}
+	ies := make([]*ie.IE, 0, 1+len(usageReports))
+	ies = append(ies, reportType)
+	ies = append(ies, usageReports...)
+	return Marshal(h, ies)
+}
+
+// SessionReportResponse is a parsed PFCP Session Report Response per TS
+// 29.244 Rel-15 Table 7.5.9.1-1. Update BAR and PFCPSRRsp-Flags (both C)
+// are not implemented — no BAR/buffering support this phase (see
+// internal/pfcp/ie's package doc comment).
+type SessionReportResponse struct {
+	Header
+	Cause *ie.IE // M per Table 7.5.9.1-1
+}
+
+// ParseSessionReportResponse decodes raw PFCP bytes.
+func ParseSessionReportResponse(b []byte) (*SessionReportResponse, error) {
+	h, ies, err := Parse(b)
+	if err != nil {
+		return nil, err
+	}
+	if !h.HasSEID {
+		return nil, fmt.Errorf("SessionReportResponse: S flag must be 1 for session-level messages (§7.2.2.4.1)")
+	}
+	if h.MessageType != MsgTypeSessionReportResponse {
+		return nil, fmt.Errorf("SessionReportResponse: wrong message type %d (want %d)", h.MessageType, MsgTypeSessionReportResponse)
+	}
+	resp := &SessionReportResponse{Header: h, Cause: ie.Find(ies, ie.TypeCause)}
+	if resp.Cause == nil {
+		return nil, fmt.Errorf("SessionReportResponse: missing mandatory Cause IE (Table 7.5.9.1-1)")
+	}
+	return resp, nil
+}
+
+// MarshalSessionReportResponse builds a Session Report Response.
+// headerSEID echoes the request's own header SEID (the CP's F-SEID) —
+// per §7.2.2.4.2's rule, unchanged by request/response direction.
+func MarshalSessionReportResponse(seq uint32, headerSEID uint64, cause uint8) ([]byte, error) {
+	h := Header{Version: pfcpVersion, HasSEID: true, SEID: headerSEID, MessageType: MsgTypeSessionReportResponse, SequenceNumber: seq}
 	return Marshal(h, []*ie.IE{ie.NewCause(cause)})
 }

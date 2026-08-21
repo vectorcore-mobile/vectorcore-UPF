@@ -282,6 +282,243 @@ func TestPDRIDFARIDPrecedenceWireFormat(t *testing.T) {
 	}
 }
 
+// TestQERIDWireFormat derives the golden vector from TS 29.244 Rel-15
+// §8.2.75 Figure 8.2.75-1: Type=109 (0x6D), 4-byte unsigned.
+func TestQERIDWireFormat(t *testing.T) {
+	got := ie.NewQERID(1).Marshal()
+	want := []byte{0x00, 0x6D, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("NewQERID(1).Marshal() = % x, want % x", got, want)
+	}
+	decoded, err := (&ie.IE{Type: ie.TypeQERID, Value: got[4:]}).QERIDValue()
+	if err != nil || decoded != 1 {
+		t.Fatalf("QERIDValue = %d err=%v, want 1", decoded, err)
+	}
+}
+
+// TestQERCorrelationIDWireFormat derives the golden vector from TS 29.244
+// Rel-15 §8.2.10 Figure 8.2.10-1: Type=28 (0x1C), 4-byte unsigned.
+func TestQERCorrelationIDWireFormat(t *testing.T) {
+	got := ie.NewQERCorrelationID(0x12345678).Marshal()
+	want := []byte{0x00, 0x1C, 0x00, 0x04, 0x12, 0x34, 0x56, 0x78}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("NewQERCorrelationID.Marshal() = % x, want % x", got, want)
+	}
+	decoded, err := (&ie.IE{Type: ie.TypeQERCorrelationID, Value: got[4:]}).QERCorrelationIDValue()
+	if err != nil || decoded != 0x12345678 {
+		t.Fatalf("QERCorrelationIDValue = %#x err=%v, want 0x12345678", decoded, err)
+	}
+}
+
+// TestGateStatusWireFormat_AllStates derives the golden vectors from TS
+// 29.244 Rel-15 §8.2.7 Figure 8.2.7-1 (Type=25=0x19, octet 5: bits 8-5
+// spare, bits 4-3 = UL Gate, bits 2-1 = DL Gate) and Tables 8.2.7-1/
+// 8.2.7-2 (OPEN=0, CLOSED=1). C17: exercises every UL/DL combination, not
+// just the always-open state this phase's provisioner currently sends.
+func TestGateStatusWireFormat_AllStates(t *testing.T) {
+	cases := []struct {
+		g    ie.GateStatus
+		byte byte
+	}{
+		{ie.GateStatus{UL: ie.GateOpen, DL: ie.GateOpen}, 0x00},
+		{ie.GateStatus{UL: ie.GateClosed, DL: ie.GateOpen}, 0x04},
+		{ie.GateStatus{UL: ie.GateOpen, DL: ie.GateClosed}, 0x01},
+		{ie.GateStatus{UL: ie.GateClosed, DL: ie.GateClosed}, 0x05},
+	}
+	for _, c := range cases {
+		got := ie.NewGateStatus(c.g).Marshal()
+		want := []byte{0x00, 0x19, 0x00, 0x01, c.byte}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("NewGateStatus(%+v).Marshal() = % x, want % x", c.g, got, want)
+		}
+		decoded, err := (&ie.IE{Type: ie.TypeGateStatus, Value: got[4:]}).GateStatusValue()
+		if err != nil || decoded != c.g {
+			t.Fatalf("GateStatusValue = %+v err=%v, want %+v", decoded, err, c.g)
+		}
+	}
+}
+
+// TestMBRGBRWireFormat derives the golden vector from TS 29.244 Rel-15
+// §8.2.8 Figure 8.2.8-1 / §8.2.9 Figure 8.2.9-1: Type=26/27, 10-byte
+// value = 5-byte UL | 5-byte DL, each kbps as a big-endian unsigned
+// integer.
+func TestMBRGBRWireFormat(t *testing.T) {
+	rate := ie.BitRate{UL: 1000, DL: 2000} // 1000=0x03E8, 2000=0x07D0
+	wantValue := []byte{0x00, 0x00, 0x00, 0x03, 0xE8, 0x00, 0x00, 0x00, 0x07, 0xD0}
+
+	gotMBR := ie.NewMBR(rate).Marshal()
+	wantMBR := append([]byte{0x00, 0x1A, 0x00, 0x0A}, wantValue...)
+	if !bytes.Equal(gotMBR, wantMBR) {
+		t.Fatalf("NewMBR.Marshal() = % x, want % x", gotMBR, wantMBR)
+	}
+	decodedMBR, err := (&ie.IE{Type: ie.TypeMBR, Value: gotMBR[4:]}).MBRValue()
+	if err != nil || decodedMBR != rate {
+		t.Fatalf("MBRValue = %+v err=%v, want %+v", decodedMBR, err, rate)
+	}
+
+	gotGBR := ie.NewGBR(rate).Marshal()
+	wantGBR := append([]byte{0x00, 0x1B, 0x00, 0x0A}, wantValue...)
+	if !bytes.Equal(gotGBR, wantGBR) {
+		t.Fatalf("NewGBR.Marshal() = % x, want % x", gotGBR, wantGBR)
+	}
+	decodedGBR, err := (&ie.IE{Type: ie.TypeGBR, Value: gotGBR[4:]}).GBRValue()
+	if err != nil || decodedGBR != rate {
+		t.Fatalf("GBRValue = %+v err=%v, want %+v", decodedGBR, err, rate)
+	}
+}
+
+// TestSDFFilterWireFormat derives the golden vector from TS 29.244 Rel-15
+// §8.2.5 Figure 8.2.5-1 (Type=23=0x17, Octet 5 flags: bit 1=FD) plus this
+// project's own scoped-down Flow Description content (SDFFilter's doc
+// comment): 2-byte Length of Flow Description, then a fixed 3-byte
+// protocol+remote-port encoding.
+func TestSDFFilterWireFormat(t *testing.T) {
+	f := ie.SDFFilter{Protocol: 17, RemotePort: 5060} // 17=0x11, 5060=0x13C4
+	got := ie.NewSDFFilter(f).Marshal()
+	want := []byte{0x00, 0x17, 0x00, 0x06, 0x01, 0x00, 0x03, 0x11, 0x13, 0xC4}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("NewSDFFilter(%+v).Marshal() = % x, want % x", f, got, want)
+	}
+	decoded, err := (&ie.IE{Type: ie.TypeSDFFilter, Value: got[4:]}).SDFFilterValue()
+	if err != nil || decoded != f {
+		t.Fatalf("SDFFilterValue = %+v err=%v, want %+v", decoded, err, f)
+	}
+
+	// Wildcard-both-fields is a legal encoding this codebase never
+	// produces itself (config validation requires at least one component,
+	// see internal/config/smf/config.go) but must still decode cleanly if
+	// ever received.
+	zero := ie.SDFFilter{}
+	gotZero := ie.NewSDFFilter(zero).Marshal()
+	decodedZero, err := (&ie.IE{Type: ie.TypeSDFFilter, Value: gotZero[4:]}).SDFFilterValue()
+	if err != nil || decodedZero != zero {
+		t.Fatalf("SDFFilterValue (zero) = %+v err=%v, want %+v", decodedZero, err, zero)
+	}
+}
+
+// TestSDFFilterValue_RejectsUnsupportedVariants covers every rejection
+// path SDFFilterValue documents, per C17's "exercise every spec-defined
+// flag state, not only the states this phase sends" applied to the flags
+// octet's TTC/SPI/FL/BID bits.
+func TestSDFFilterValue_RejectsUnsupportedVariants(t *testing.T) {
+	cases := []struct {
+		name string
+		v    []byte
+	}{
+		{"empty", nil},
+		{"FD bit not set", []byte{0x00}},
+		{"TTC bit set", []byte{0x03, 0x00, 0x03, 17, 0x13, 0xC4}},
+		{"SPI bit set", []byte{0x05, 0x00, 0x03, 17, 0x13, 0xC4}},
+		{"FL bit set", []byte{0x09, 0x00, 0x03, 17, 0x13, 0xC4}},
+		{"BID bit set", []byte{0x11, 0x00, 0x03, 17, 0x13, 0xC4}},
+		{"missing length octets", []byte{0x01}},
+		{"declared length exceeds actual", []byte{0x01, 0x00, 0x05, 17, 0x13, 0xC4}},
+		{"unsupported FD length (too short)", []byte{0x01, 0x00, 0x02, 17, 0x13}},
+		{"unsupported FD length (too long)", []byte{0x01, 0x00, 0x04, 17, 0x13, 0xC4, 0x00}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := (&ie.IE{Type: ie.TypeSDFFilter, Value: c.v}).SDFFilterValue()
+			if err == nil {
+				t.Fatalf("SDFFilterValue(% x) = nil error, want a rejection", c.v)
+			}
+		})
+	}
+}
+
+// TestTransportLevelMarkingWireFormat derives the golden vector from TS
+// 29.244 Rel-15 §8.2.12 Figure 8.2.12-1: Type=30 (0x1E), 2-byte value =
+// DSCP in the ToS/Traffic-Class byte's upper 6 bits | fixed mask 0xFC.
+// DSCP 46 (0x2E, EF/voice) -> octet 1 = 0x2E<<2 = 0xB8.
+func TestTransportLevelMarkingWireFormat(t *testing.T) {
+	got := ie.NewTransportLevelMarking(46).Marshal()
+	want := []byte{0x00, 0x1E, 0x00, 0x02, 0xB8, 0xFC}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("NewTransportLevelMarking(46).Marshal() = % x, want % x", got, want)
+	}
+	decoded, err := (&ie.IE{Type: ie.TypeTransportLevelMarking, Value: got[4:]}).TransportLevelMarkingValue()
+	if err != nil || decoded != 46 {
+		t.Fatalf("TransportLevelMarkingValue = %d err=%v, want 46", decoded, err)
+	}
+	// DSCP 0 with all bits set in the byte otherwise (ECN bits present in
+	// a real packet's ToS byte) is out of this IE's own scope — this IE
+	// only ever carries the DSCP+fixed-mask pair, never a live packet's
+	// ToS byte, so a boundary check on DSCP=63 (max 6-bit value) is the
+	// relevant C17 case here.
+	got2 := ie.NewTransportLevelMarking(63).Marshal()
+	want2 := []byte{0x00, 0x1E, 0x00, 0x02, 0xFC, 0xFC}
+	if !bytes.Equal(got2, want2) {
+		t.Fatalf("NewTransportLevelMarking(63).Marshal() = % x, want % x", got2, want2)
+	}
+}
+
+// TestCreateQERGroupedRoundTrip verifies the Create QER grouped IE
+// (Type=7, TS 29.244 Rel-15 Table 7.5.2.5-1) carries QER ID, Gate Status,
+// and MBR children correctly.
+func TestCreateQERGroupedRoundTrip(t *testing.T) {
+	qer := ie.NewCreateQER(
+		ie.NewQERID(1),
+		ie.NewGateStatus(ie.GateStatus{UL: ie.GateOpen, DL: ie.GateOpen}),
+		ie.NewMBR(ie.BitRate{UL: 1000, DL: 2000}),
+	)
+	parsed, err := ie.ParseIEs(qer.Marshal())
+	if err != nil || len(parsed) != 1 {
+		t.Fatalf("ParseIEs: %v (n=%d)", err, len(parsed))
+	}
+	children, err := parsed[0].Children()
+	if err != nil || len(children) != 3 {
+		t.Fatalf("Children: %v (n=%d)", err, len(children))
+	}
+	idIE := ie.Find(children, ie.TypeQERID)
+	if idIE == nil {
+		t.Fatal("QER ID child not found")
+	}
+	if id, err := idIE.QERIDValue(); err != nil || id != 1 {
+		t.Fatalf("QERIDValue = %d err=%v, want 1", id, err)
+	}
+}
+
+// TestUpdateQERGroupedRoundTrip verifies Update QER (Stage C Phase 9b, TS
+// 29.244 Rel-15 Table 7.5.4.5-1, type=14) — both the golden type-number
+// bytes (C14, not just round-trip) and the partial-update contract: only
+// present fields (here, just Gate Status — MBR/GBR deliberately omitted)
+// are carried, per the table's NOTE 1 ("The IEs which do not need to be
+// modified shall not be included in the Update QER IE").
+func TestUpdateQERGroupedRoundTrip(t *testing.T) {
+	uqer := ie.NewUpdateQER(
+		ie.NewQERID(1),
+		ie.NewGateStatus(ie.GateStatus{UL: ie.GateClosed, DL: ie.GateOpen}),
+	)
+	raw := uqer.Marshal()
+	// Type=14 (0x000E), big-endian, per Table 8.1.2-1's "Update QER IE
+	// Type = 14 (decimal)".
+	if raw[0] != 0x00 || raw[1] != 0x0E {
+		t.Fatalf("Update QER type bytes = %#02x %#02x, want 0x00 0x0E", raw[0], raw[1])
+	}
+	parsed, err := ie.ParseIEs(raw)
+	if err != nil || len(parsed) != 1 {
+		t.Fatalf("ParseIEs: %v (n=%d)", err, len(parsed))
+	}
+	if parsed[0].Type != ie.TypeUpdateQER {
+		t.Fatalf("parsed Type = %d, want %d", parsed[0].Type, ie.TypeUpdateQER)
+	}
+	children, err := parsed[0].Children()
+	if err != nil || len(children) != 2 {
+		t.Fatalf("Children: %v (n=%d), want 2 (QER ID, Gate Status only — no MBR/GBR)", err, len(children))
+	}
+	if ie.Find(children, ie.TypeMBR) != nil || ie.Find(children, ie.TypeGBR) != nil {
+		t.Fatal("Update QER carried MBR/GBR that was never set — violates the table's NOTE 1")
+	}
+	gateIE := ie.Find(children, ie.TypeGateStatus)
+	if gateIE == nil {
+		t.Fatal("Gate Status child not found")
+	}
+	gate, err := gateIE.GateStatusValue()
+	if err != nil || gate.UL != ie.GateClosed || gate.DL != ie.GateOpen {
+		t.Fatalf("GateStatusValue = %+v err=%v, want {UL:Closed DL:Open}", gate, err)
+	}
+}
+
 // TestGroupedIERoundTrip verifies grouped IE encoding/decoding (Type |
 // Length | concatenated child IEs, no instance field — see the package
 // doc comment on why C10 doesn't apply here).
@@ -336,6 +573,26 @@ func FuzzParseIEs(f *testing.F) {
 		ie.NewCreatePDR(ie.NewPDRID(1), ie.NewPrecedence(100), ie.NewPDI(ie.NewSourceInterface(0), ie.NewFTEIDChoose()), ie.NewFARID(1)).Marshal(),
 		ie.NewNetworkInstance("internet").Marshal(),
 		ie.NewNetworkInstance("").Marshal(),
+		ie.NewQERID(1).Marshal(),
+		ie.NewQERCorrelationID(1).Marshal(),
+		ie.NewGateStatus(ie.GateStatus{UL: ie.GateClosed, DL: ie.GateOpen}).Marshal(),
+		ie.NewMBR(ie.BitRate{UL: 1000, DL: 2000}).Marshal(),
+		ie.NewGBR(ie.BitRate{UL: 64, DL: 32}).Marshal(),
+		ie.NewTransportLevelMarking(46).Marshal(),
+		ie.NewCreateQER(ie.NewQERID(1), ie.NewGateStatus(ie.GateStatus{UL: ie.GateOpen, DL: ie.GateOpen}), ie.NewMBR(ie.BitRate{UL: 1000, DL: 2000})).Marshal(),
+		ie.NewSDFFilter(ie.SDFFilter{Protocol: 17, RemotePort: 5060}).Marshal(),
+		// URR (Stage C Phase 10):
+		ie.NewURRID(1).Marshal(),
+		ie.NewMeasurementMethodVolume().Marshal(),
+		ie.NewReportingTriggersVolume().Marshal(),
+		ie.NewVolumeThreshold(ie.Volume{HasTotal: true, Total: 90_000_000}).Marshal(),
+		ie.NewVolumeQuota(ie.Volume{HasUL: true, UL: 1, HasDL: true, DL: 2}).Marshal(),
+		ie.NewVolumeMeasurement(ie.Volume{HasTotal: true, HasUL: true, HasDL: true, Total: 1, UL: 2, DL: 3}).Marshal(),
+		ie.NewReportTypeUsageReport().Marshal(),
+		ie.NewUsageReportTrigger(ie.UsageReportTrigger{VolumeThreshold: true, VolumeQuota: true}).Marshal(),
+		ie.NewURSEQN(0).Marshal(),
+		ie.NewCreateURR(ie.NewURRID(1), ie.NewMeasurementMethodVolume(), ie.NewReportingTriggersVolume()).Marshal(),
+		ie.NewUsageReport(ie.NewURRID(1), ie.NewURSEQN(0), ie.NewUsageReportTrigger(ie.UsageReportTrigger{VolumeThreshold: true}), ie.NewVolumeMeasurement(ie.Volume{HasTotal: true, Total: 1})).Marshal(),
 		{},
 		{0x00, 0x13, 0x00},
 	}
@@ -349,5 +606,38 @@ func FuzzParseIEs(f *testing.F) {
 			}
 		}()
 		_, _ = ie.ParseIEs(data)
+	})
+}
+
+// FuzzSDFFilterValue seeds from TestSDFFilterWireFormat's golden vectors
+// and TestSDFFilterValue_RejectsUnsupportedVariants' known-bad inputs, per
+// C20 — SDFFilterValue has more conditional branches (flag-bit checks,
+// declared-vs-actual length checks) than this package's simpler fixed-
+// width decoders, so unlike those it gets its own dedicated fuzz target,
+// matching internal/gtpv2/tft.FuzzParse's precedent for a
+// similarly-branching untrusted-input parser.
+func FuzzSDFFilterValue(f *testing.F) {
+	seeds := [][]byte{
+		{0x01, 0x00, 0x03, 0x11, 0x13, 0xC4},
+		{0x01, 0x00, 0x03, 0x00, 0x00, 0x00},
+		nil,
+		{},
+		{0x00},
+		{0x01},
+		{0x03, 0x00, 0x03, 0x11, 0x13, 0xC4},
+		{0x11, 0x00, 0x03, 0x11, 0x13, 0xC4},
+		{0x01, 0x00, 0x05, 0x11, 0x13, 0xC4},
+		{0x01, 0x00, 0x02, 0x11, 0x13},
+	}
+	for _, s := range seeds {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("SDFFilterValue panicked on % x: %v", data, r)
+			}
+		}()
+		_, _ = (&ie.IE{Type: ie.TypeSDFFilter, Value: data}).SDFFilterValue()
 	})
 }

@@ -134,7 +134,7 @@ func TestParse_EmptyInput(t *testing.T) {
 
 // TestGet_NilContainer: Get/Has must be safe to call on a nil *Container
 // (e.g. "request had no PCO IE at all") without a nil-pointer panic —
-// callers in internal/smf/s5c rely on this.
+// callers in internal/smf/gtpc rely on this.
 func TestGet_NilContainer(t *testing.T) {
 	var c *Container
 	if c.Has(IDDNSServerIPv4Request) {
@@ -169,6 +169,79 @@ func TestMultipleDNSServers(t *testing.T) {
 	}
 }
 
+// TestParse_PCSCFRequestGoldenVector: hand-derived per TS 24.008 Figure
+// 10.5.136 / §10.5.6.3.1 (MS-to-network direction), a UE requesting
+// P-CSCF IPv4 Address (0x000C), empty-content request entry.
+//
+//	octet3        = 0x00
+//	entry1: 00 0C 00                             (id=0x000C, len=0)
+func TestParse_PCSCFRequestGoldenVector(t *testing.T) {
+	raw := []byte{0x00, 0x00, 0x0C, 0x00}
+	c, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if len(c.Entries) != 1 || c.Entries[0].ID != IDPCSCFIPv4Request || len(c.Entries[0].Contents) != 0 {
+		t.Errorf("Entries = %+v, want one entry ID=0x000C len=0", c.Entries)
+	}
+	if !c.Has(IDPCSCFIPv4Request) {
+		t.Error("Has(IDPCSCFIPv4Request) = false, want true")
+	}
+}
+
+// TestMarshal_PCSCFResponseGoldenVector: hand-derived expected bytes per
+// TS 24.008 for the network-to-MS direction, P-CSCF IPv4 Address =
+// 192.0.2.10, compared against bytes computed by hand from the spec
+// figure, not merely round-tripped through Parse.
+//
+//	octet3        = 0x00
+//	entry1: 00 0C 04 C0 00 02 0A                 (id=0x000C, len=4, 192.0.2.10)
+func TestMarshal_PCSCFResponseGoldenVector(t *testing.T) {
+	c := &Container{
+		ConfigProtocol: ConfigProtocolPPP,
+		Entries:        []Entry{NewPCSCFIPv4([4]byte{192, 0, 2, 10})},
+	}
+	got := c.Marshal()
+	want := []byte{0x00, 0x00, 0x0C, 0x04, 0xC0, 0x00, 0x02, 0x0A}
+	if !bytes.Equal(got, want) {
+		t.Errorf("Marshal() = % X, want % X", got, want)
+	}
+	back, err := Parse(got)
+	if err != nil {
+		t.Fatalf("Parse(Marshal()): %v", err)
+	}
+	if len(back.Entries) != 1 || back.Entries[0].ID != IDPCSCFIPv4 {
+		t.Errorf("round-trip mismatch: %+v", back)
+	}
+}
+
+// TestMultiplePCSCFAddresses mirrors TestMultipleDNSServers: TS 24.008's
+// own text allows more than one P-CSCF IPv4 Address logical unit (each a
+// separate entry with the same container ID), with an explicit
+// spec-stated 3-instance practical ceiling on the MS receiving side (this
+// package itself has no such cap — internal/config/smf enforces it at
+// config-validation time, matching where DNS's own local cap lives).
+func TestMultiplePCSCFAddresses(t *testing.T) {
+	c := &Container{Entries: []Entry{
+		NewPCSCFIPv4([4]byte{192, 0, 2, 10}),
+		NewPCSCFIPv4([4]byte{192, 0, 2, 11}),
+	}}
+	raw := c.Marshal()
+	back, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	var count int
+	for _, e := range back.Entries {
+		if e.ID == IDPCSCFIPv4 {
+			count++
+		}
+	}
+	if count != 2 {
+		t.Errorf("count = %d, want 2", count)
+	}
+}
+
 // FuzzParse: the PCO container arrives as untrusted network input
 // forwarded verbatim by the SGW from the UE — per rule C20, seeded from
 // this file's golden wire vectors.
@@ -181,6 +254,8 @@ func FuzzParse(f *testing.F) {
 	f.Add([]byte{0x00, 0x00, 0x0D, 0x04, 0x08, 0x08})
 	f.Add([]byte{})
 	f.Add([]byte{0x00, 0xFF, 0xFF, 0xFF}) // huge declared length, few bytes remain
+	f.Add([]byte{0x00, 0x00, 0x0C, 0x00})
+	f.Add([]byte{0x00, 0x00, 0x0C, 0x04, 0xC0, 0x00, 0x02, 0x0A})
 	f.Fuzz(func(t *testing.T, raw []byte) {
 		c, err := Parse(raw)
 		if err != nil {

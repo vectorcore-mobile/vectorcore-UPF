@@ -29,6 +29,19 @@ const (
 	MsgTypeModifyBearerResponse  uint8 = 35
 	MsgTypeDeleteSessionRequest  uint8 = 36
 	MsgTypeDeleteSessionResponse uint8 = 37
+	// Message type values per TS 29.274 Rel-15 Table 6.1-1 (Stage B Phase
+	// 8), extracted from docs/specs/29274-f90.docx: "95 | Create Bearer
+	// Request", "96 | Create Bearer Response", "97 | Update Bearer
+	// Request", "98 | Update Bearer Response", "99 | Delete Bearer
+	// Request", "100 | Delete Bearer Response" — confirmed against
+	// vectorcore-sgw/internal/gtpv2/message/message.go (see
+	// docs/compliance/phase8-dedicated-bearers-tft.md).
+	MsgTypeCreateBearerRequest  uint8 = 95
+	MsgTypeCreateBearerResponse uint8 = 96
+	MsgTypeUpdateBearerRequest  uint8 = 97
+	MsgTypeUpdateBearerResponse uint8 = 98
+	MsgTypeDeleteBearerRequest  uint8 = 99
+	MsgTypeDeleteBearerResponse uint8 = 100
 )
 
 // ResponseTypeFor returns the response message type for a given request
@@ -45,6 +58,12 @@ func ResponseTypeFor(reqType uint8) (uint8, bool) {
 		return MsgTypeModifyBearerResponse, true
 	case MsgTypeDeleteSessionRequest:
 		return MsgTypeDeleteSessionResponse, true
+	case MsgTypeCreateBearerRequest:
+		return MsgTypeCreateBearerResponse, true
+	case MsgTypeUpdateBearerRequest:
+		return MsgTypeUpdateBearerResponse, true
+	case MsgTypeDeleteBearerRequest:
+		return MsgTypeDeleteBearerResponse, true
 	}
 	return 0, false
 }
@@ -64,6 +83,12 @@ func RequestTypeFor(respType uint8) (uint8, bool) {
 		return MsgTypeModifyBearerRequest, true
 	case MsgTypeDeleteSessionResponse:
 		return MsgTypeDeleteSessionRequest, true
+	case MsgTypeCreateBearerResponse:
+		return MsgTypeCreateBearerRequest, true
+	case MsgTypeUpdateBearerResponse:
+		return MsgTypeUpdateBearerRequest, true
+	case MsgTypeDeleteBearerResponse:
+		return MsgTypeDeleteBearerRequest, true
 	}
 	return 0, false
 }

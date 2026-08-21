@@ -78,6 +78,28 @@ func (p *Pool) Allocate() (netip.Addr, error) {
 	return netip.Addr{}, fmt.Errorf("ippool: exhausted")
 }
 
+// Reserve marks addr as allocated without drawing it from the cursor scan,
+// for restoring a UE address from persisted session state (Stage A Phase
+// 6). Returns false if addr is already allocated (collision) or outside
+// this pool's usable range — the caller should treat the restored record
+// as unusable in either case.
+func (p *Pool) Reserve(addr netip.Addr) bool {
+	if !addr.Is4() {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	v := addrToUint32(addr)
+	if v < p.firstUE || v >= p.firstUE+p.usable {
+		return false
+	}
+	if _, taken := p.allocated[addr]; taken {
+		return false
+	}
+	p.allocated[addr] = struct{}{}
+	return true
+}
+
 // Release returns an address to the pool.
 func (p *Pool) Release(addr netip.Addr) {
 	p.mu.Lock()

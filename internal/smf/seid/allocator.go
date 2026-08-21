@@ -45,6 +45,22 @@ func (a *Allocator) Alloc() (uint64, error) {
 	return 0, fmt.Errorf("seid: allocator exhausted after 1024 attempts")
 }
 
+// Reserve marks s as allocated without generating it, for restoring
+// previously allocated SEIDs from persisted state (Stage A Phase 6).
+// Returns false if s is already reserved (collision) or zero.
+func (a *Allocator) Reserve(s uint64) bool {
+	if s == 0 {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if _, exists := a.used[s]; exists {
+		return false
+	}
+	a.used[s] = struct{}{}
+	return true
+}
+
 // Free releases a previously allocated SEID back to the pool.
 func (a *Allocator) Free(s uint64) {
 	if s == 0 {

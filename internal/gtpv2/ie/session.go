@@ -35,6 +35,12 @@ const (
 	TypeUETimeZone     uint8 = 114
 	TypeAPNRestriction uint8 = 127
 	TypeSelectionMode  uint8 = 128
+
+	// TypeBearerTFT per TS 29.274 Rel-15 §8.1 Table 8.1-1 (Stage B Phase
+	// 8): "84 | EPS Bearer Level Traffic Flow Template (Bearer TFT) |
+	// Variable Length / 8.19". §8.19 points to TS 24.008 §10.5.6.12 for the
+	// TFT's own byte encoding — see internal/gtpv2/tft.
+	TypeBearerTFT uint8 = 84
 )
 
 // Cause values per TS 29.274 Rel-15 §8.4 Table 8.4-1. Only the values this
@@ -50,6 +56,10 @@ const (
 	CausePreferredPDNTypeNotSupported uint8 = 83
 	CauseAllDynamicAddressesOccupied  uint8 = 84
 	CauseRequestRejected              uint8 = 94
+	// CauseUserAuthenticationFailed (Stage D Phase 11, S2b S6b-authorization
+	// rejection) — TS 29.274 Rel-15 Cause value table (docs/specs/29274-f90.docx):
+	// "92 | User authentication failed".
+	CauseUserAuthenticationFailed uint8 = 92
 )
 
 // PDN Type values per TS 29.274 Rel-15 §8.34 Table 8.34-1 / Table 8.14-1.
@@ -61,12 +71,45 @@ const (
 )
 
 // F-TEID Interface Type values per TS 29.274 Rel-15 §8.22 (bullet list).
-// Only the S5/S8 values this phase uses are defined.
+// Only the S5/S8 and S2b values this project uses are defined.
 const (
 	IFTypeS5S8USGW uint8 = 4
 	IFTypeS5S8UPGW uint8 = 5
 	IFTypeS5S8CSGW uint8 = 6
 	IFTypeS5S8CPGW uint8 = 7
+
+	// S2b values (Stage D Phase 11) — quoted extract, TS 29.274 Rel-15
+	// §8.22's numbered list (docs/specs/29274-f90.docx, paragraphs
+	// 2563-2566):
+	//   "30: S2b ePDG GTP-C interface"
+	//   "31: S2b-U ePDG GTP-U interface"
+	//   "32: S2b PGW GTP-C interface"
+	//   "33: S2b-U PGW GTP-U interface"
+	// Independently confirmed against a real S2b peer's own wire
+	// construction (/usr/src/vectorcore-ePDG/internal/s2b/codec.go,
+	// read-only reference — see CLAUDE.md's INTEROP AUTHORITY), which
+	// uses these exact numeric values.
+	IFTypeS2BePDGGTPC uint8 = 30
+	IFTypeS2BePDGGTPU uint8 = 31
+	IFTypeS2BPGWGTPC  uint8 = 32
+	IFTypeS2BPGWGTPU  uint8 = 33
+
+	// S2a values (Stage D Phase 12) — quoted extract, TS 29.274 Rel-15
+	// §8.22's numbered list (docs/specs/29274-f90.docx, paragraphs
+	// 2567-2570, immediately following S2b's 2563-2566 above):
+	//   "34: S2a TWAN GTP-U interface"
+	//   "35: S2a TWAN GTP-C interface"
+	//   "36: S2a PGW GTP-C interface"
+	//   "37: S2a PGW GTP-U interface"
+	// Independently confirmed against a real S2a peer's own wire
+	// construction (/usr/src/vectorcore-twag/internal/gtp/gtpv2_ie.go,
+	// read-only reference — see CLAUDE.md's INTEROP AUTHORITY: its
+	// ifaceS2aTWANGTPU/GTPC/PGWGTPC/PGWGTPU constants use these exact
+	// numeric values, 34-37).
+	IFTypeS2ATWANGTPU uint8 = 34
+	IFTypeS2ATWANGTPC uint8 = 35
+	IFTypeS2APGWGTPC  uint8 = 36
+	IFTypeS2APGWGTPU  uint8 = 37
 )
 
 // FindAll returns all IEs with the given type.
@@ -194,6 +237,21 @@ func NewRATType(ratType uint8) *IE { return &IE{Type: TypeRATType, Value: []byte
 // §8.57 Figure 8.57-1: octet 5 = the full Restriction Type value (0-4 per
 // Table 8.57-1), no bit masking.
 func NewAPNRestriction(value uint8) *IE { return &IE{Type: TypeAPNRestriction, Value: []byte{value}} }
+
+// NewBearerTFT wraps an already-encoded TFT (see internal/gtpv2/tft) in
+// the GTPv2-C Bearer TFT IE per TS 29.274 Rel-15 §8.19: the IE's value is
+// the TS 24.008 §10.5.6.12-encoded TFT content verbatim, same
+// wrap-only-no-extra-framing pattern as NewPCO below.
+func NewBearerTFT(tftBytes []byte) *IE { return &IE{Type: TypeBearerTFT, Value: tftBytes} }
+
+// BearerTFTValue returns the raw TFT bytes (see internal/gtpv2/tft for
+// parsing them) per TS 29.274 Rel-15 §8.19.
+func (i *IE) BearerTFTValue() ([]byte, error) {
+	if i.Type != TypeBearerTFT {
+		return nil, fmt.Errorf("IE type %d is not Bearer TFT", i.Type)
+	}
+	return i.Value, nil
+}
 
 // NewPCO wraps a PCO container's already-encoded bytes (see
 // internal/gtpv2/pco) in the GTPv2-C PCO IE per TS 29.274 Rel-15 §8.13:

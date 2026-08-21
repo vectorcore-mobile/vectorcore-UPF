@@ -5,12 +5,15 @@ go 1.26.2
 require (
 	github.com/cilium/ebpf v0.21.0
 	github.com/danielgtaylor/huma/v2 v2.38.0
+	github.com/fiorix/go-diameter/v4 v4.3.0
+	github.com/ishidawataru/sctp v0.0.0-20251114114122-19ddcbc6aae2
 	github.com/labstack/echo/v4 v4.15.4
 	github.com/prometheus/client_golang v1.24.1
 	github.com/vishvananda/netlink v1.3.1
 	github.com/vishvananda/netns v0.0.5
 	golang.org/x/sys v0.47.0
 	gopkg.in/yaml.v3 v3.0.1
+	layeh.com/radius v0.0.0-20231213012653-1006025d24f8
 )
 
 require (

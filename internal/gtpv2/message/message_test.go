@@ -218,8 +218,12 @@ func TestResponseTypeFor(t *testing.T) {
 	if !ok || got != MsgTypeEchoResponse {
 		t.Fatalf("ResponseTypeFor(EchoRequest) = %d,%v want %d,true", got, ok, MsgTypeEchoResponse)
 	}
-	if _, ok := ResponseTypeFor(99); ok {
-		t.Fatal("ResponseTypeFor(99) should be (0,false) — not implemented in this phase")
+	// 99 = Delete Bearer Request, implemented as of Stage B Phase 8.
+	if got, ok := ResponseTypeFor(99); !ok || got != MsgTypeDeleteBearerResponse {
+		t.Fatalf("ResponseTypeFor(99) = %d,%v want %d,true", got, ok, MsgTypeDeleteBearerResponse)
+	}
+	if _, ok := ResponseTypeFor(200); ok {
+		t.Fatal("ResponseTypeFor(200) should be (0,false) — genuinely unimplemented message type")
 	}
 }
 

@@ -157,10 +157,11 @@ func TestSessionEstablishmentRoundTrip(t *testing.T) {
 	nodeID := ie.NewNodeIDIPv4(mustAddr("10.0.0.1"))
 	cpFSEID := ie.NewFSEID(42, mustAddr("10.0.0.1"))
 	createPDR := ie.NewCreatePDR(ie.NewPDRID(1), ie.NewPrecedence(100),
-		ie.NewPDI(ie.NewSourceInterface(ie.InterfaceAccess), ie.NewFTEIDChoose()), ie.NewFARID(1))
+		ie.NewPDI(ie.NewSourceInterface(ie.InterfaceAccess), ie.NewFTEIDChoose()), ie.NewFARID(1), ie.NewQERID(1))
 	createFAR := ie.NewCreateFAR(ie.NewFARID(1), ie.NewApplyAction(ie.ApplyActionFORW))
+	createQER := ie.NewCreateQER(ie.NewQERID(1), ie.NewGateStatus(ie.GateStatus{UL: ie.GateOpen, DL: ie.GateOpen}), ie.NewMBR(ie.BitRate{UL: 1000, DL: 2000}))
 
-	raw, err := message.MarshalSessionEstablishmentRequest(1, nodeID, cpFSEID, []*ie.IE{createPDR}, []*ie.IE{createFAR})
+	raw, err := message.MarshalSessionEstablishmentRequest(1, nodeID, cpFSEID, []*ie.IE{createPDR}, []*ie.IE{createFAR}, []*ie.IE{createQER}, nil)
 	if err != nil {
 		t.Fatalf("MarshalSessionEstablishmentRequest: %v", err)
 	}
@@ -171,8 +172,20 @@ func TestSessionEstablishmentRoundTrip(t *testing.T) {
 	if req.SEID != 0 {
 		t.Fatalf("initial request header SEID = %d, want 0 (§7.2.2.4.2)", req.SEID)
 	}
-	if len(req.CreatePDRs) != 1 || len(req.CreateFARs) != 1 {
-		t.Fatalf("CreatePDRs=%d CreateFARs=%d, want 1,1", len(req.CreatePDRs), len(req.CreateFARs))
+	if len(req.CreatePDRs) != 1 || len(req.CreateFARs) != 1 || len(req.CreateQERs) != 1 {
+		t.Fatalf("CreatePDRs=%d CreateFARs=%d CreateQERs=%d, want 1,1,1", len(req.CreatePDRs), len(req.CreateFARs), len(req.CreateQERs))
+	}
+	qerChildren, err := req.CreateQERs[0].Children()
+	if err != nil {
+		t.Fatalf("CreateQERs[0].Children: %v", err)
+	}
+	mbrIE := ie.Find(qerChildren, ie.TypeMBR)
+	if mbrIE == nil {
+		t.Fatalf("Create QER missing MBR child after round trip")
+	}
+	mbr, err := mbrIE.MBRValue()
+	if err != nil || mbr.UL != 1000 || mbr.DL != 2000 {
+		t.Fatalf("MBRValue = %+v err=%v, want {1000 2000}", mbr, err)
 	}
 
 	createdPDR := ie.NewCreatedPDR(ie.NewPDRID(1), ie.NewFTEIDv4(999, mustAddr("10.0.0.2")))
@@ -262,6 +275,44 @@ func TestSessionModificationAndDeletionRoundTrip(t *testing.T) {
 	}
 }
 
+// TestSessionModificationRequestFull_UpdateQER (Stage C Phase 9b) proves
+// MarshalSessionModificationRequestFull/ParseSessionModificationRequest
+// carry Update QER end to end, alongside an unrelated Update FAR in the
+// same request — both must survive independently.
+func TestSessionModificationRequestFull_UpdateQER(t *testing.T) {
+	updateFAR := ie.NewUpdateFAR(ie.NewFARID(1), ie.NewApplyAction(ie.ApplyActionFORW))
+	updateQER := ie.NewUpdateQER(ie.NewQERID(1), ie.NewMBR(ie.BitRate{UL: 5000, DL: 10000}))
+	raw, err := message.MarshalSessionModificationRequestFull(1, 777, message.SessionModificationRequestParams{
+		UpdateFARs: []*ie.IE{updateFAR},
+		UpdateQERs: []*ie.IE{updateQER},
+	})
+	if err != nil {
+		t.Fatalf("MarshalSessionModificationRequestFull: %v", err)
+	}
+	req, err := message.ParseSessionModificationRequest(raw)
+	if err != nil {
+		t.Fatalf("ParseSessionModificationRequest: %v", err)
+	}
+	if len(req.UpdateFARs) != 1 {
+		t.Fatalf("UpdateFARs = %d, want 1", len(req.UpdateFARs))
+	}
+	if len(req.UpdateQERs) != 1 {
+		t.Fatalf("UpdateQERs = %d, want 1", len(req.UpdateQERs))
+	}
+	children, err := req.UpdateQERs[0].Children()
+	if err != nil {
+		t.Fatalf("UpdateQERs[0].Children: %v", err)
+	}
+	mbrIE := ie.Find(children, ie.TypeMBR)
+	if mbrIE == nil {
+		t.Fatal("Update QER missing MBR child")
+	}
+	mbr, err := mbrIE.MBRValue()
+	if err != nil || mbr.UL != 5000 || mbr.DL != 10000 {
+		t.Fatalf("MBRValue = %+v err=%v, want {UL:5000 DL:10000}", mbr, err)
+	}
+}
+
 func TestResponseTypeFor_RequestTypeFor(t *testing.T) {
 	pairs := map[uint8]uint8{
 		message.MsgTypeHeartbeatRequest:            message.MsgTypeHeartbeatResponse,
@@ -309,5 +360,192 @@ func FuzzParseHeader(f *testing.F) {
 			}
 		}()
 		_, _, _ = message.ParseHeader(data)
+	})
+}
+
+// FuzzParseSessionEstablishmentRequest seeds from this file's golden wire
+// vectors per rule C20 — this phase (Stage B Phase 7) modified
+// ParseSessionEstablishmentRequest to also extract CreateQERs, a new
+// grouped-IE decode path (QER ID, Gate Status, MBR) worth its own direct
+// fuzz coverage beyond the generic FuzzParseIEs in internal/pfcp/ie.
+func FuzzParseSessionEstablishmentRequest(f *testing.F) {
+	nodeID := ie.NewNodeIDIPv4(mustAddr("10.0.0.1"))
+	cpFSEID := ie.NewFSEID(42, mustAddr("10.0.0.1"))
+	createPDR := ie.NewCreatePDR(ie.NewPDRID(1), ie.NewPrecedence(100),
+		ie.NewPDI(ie.NewSourceInterface(ie.InterfaceAccess), ie.NewFTEIDChoose()), ie.NewFARID(1), ie.NewQERID(1))
+	createFAR := ie.NewCreateFAR(ie.NewFARID(1), ie.NewApplyAction(ie.ApplyActionFORW))
+	createQER := ie.NewCreateQER(ie.NewQERID(1), ie.NewGateStatus(ie.GateStatus{UL: ie.GateOpen, DL: ie.GateOpen}), ie.NewMBR(ie.BitRate{UL: 1000, DL: 2000}))
+	createQERNoMBR := ie.NewCreateQER(ie.NewQERID(2), ie.NewGateStatus(ie.GateStatus{UL: ie.GateClosed, DL: ie.GateClosed}))
+
+	seeds := [][]byte{}
+	if raw, err := message.MarshalSessionEstablishmentRequest(1, nodeID, cpFSEID, []*ie.IE{createPDR}, []*ie.IE{createFAR}, []*ie.IE{createQER}, nil); err == nil {
+		seeds = append(seeds, raw)
+	}
+	if raw, err := message.MarshalSessionEstablishmentRequest(1, nodeID, cpFSEID, []*ie.IE{createPDR}, []*ie.IE{createFAR}, []*ie.IE{createQERNoMBR}, nil); err == nil {
+		seeds = append(seeds, raw)
+	}
+	if raw, err := message.MarshalSessionEstablishmentRequest(1, nodeID, cpFSEID, []*ie.IE{createPDR}, []*ie.IE{createFAR}, nil, nil); err == nil {
+		seeds = append(seeds, raw)
+	}
+	seeds = append(seeds, []byte{}, []byte{0x21, 50, 0, 4, 0, 0, 0, 0})
+	for _, s := range seeds {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("ParseSessionEstablishmentRequest panicked on % x: %v", data, r)
+			}
+		}()
+		_, _ = message.ParseSessionEstablishmentRequest(data)
+	})
+}
+
+// FuzzParseSessionModificationRequest (Stage C Phase 9b, C20) —
+// ParseSessionModificationRequest is modified this fix-up (UpdateQERs
+// parsing added) and had no dedicated fuzz target before, despite being a
+// public parser of untrusted PFCP wire input.
+func FuzzParseSessionModificationRequest(f *testing.F) {
+	updateFAR := ie.NewUpdateFAR(ie.NewFARID(1), ie.NewApplyAction(ie.ApplyActionFORW))
+	updateQER := ie.NewUpdateQER(ie.NewQERID(1), ie.NewGateStatus(ie.GateStatus{UL: ie.GateOpen, DL: ie.GateOpen}))
+	updateQERWithMBR := ie.NewUpdateQER(ie.NewQERID(1), ie.NewMBR(ie.BitRate{UL: 1000, DL: 2000}))
+	// Stage C Phase 10b: Update URR (Gy CCA-U quota renewal).
+	updateURR := ie.NewUpdateURR(ie.NewURRID(1), ie.NewVolumeQuota(ie.Volume{HasTotal: true, Total: 100_000_000}))
+
+	seeds := [][]byte{}
+	if raw, err := message.MarshalSessionModificationRequestFull(1, 777, message.SessionModificationRequestParams{
+		UpdateFARs: []*ie.IE{updateFAR}, UpdateQERs: []*ie.IE{updateQER},
+	}); err == nil {
+		seeds = append(seeds, raw)
+	}
+	if raw, err := message.MarshalSessionModificationRequestFull(1, 777, message.SessionModificationRequestParams{
+		UpdateQERs: []*ie.IE{updateQERWithMBR},
+	}); err == nil {
+		seeds = append(seeds, raw)
+	}
+	if raw, err := message.MarshalSessionModificationRequestFull(1, 777, message.SessionModificationRequestParams{
+		UpdateURRs: []*ie.IE{updateURR},
+	}); err == nil {
+		seeds = append(seeds, raw)
+	}
+	if raw, err := message.MarshalSessionModificationRequest(1, 777, []*ie.IE{updateFAR}); err == nil {
+		seeds = append(seeds, raw)
+	}
+	seeds = append(seeds, []byte{}, []byte{0x21, 52, 0, 4, 0, 0, 0, 0})
+	for _, s := range seeds {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("ParseSessionModificationRequest panicked on % x: %v", data, r)
+			}
+		}()
+		_, _ = message.ParseSessionModificationRequest(data)
+	})
+}
+
+// TestSessionReportRequestRoundTrip proves the new (Stage C Phase 10)
+// UP-function-initiated message round-trips: Report Type=USAR plus one
+// Usage Report, header SEID = the CP's own F-SEID (§7.2.2.4.2).
+func TestSessionReportRequestRoundTrip(t *testing.T) {
+	reportType := ie.NewReportTypeUsageReport()
+	usageReport := ie.NewUsageReport(
+		ie.NewURRID(1),
+		ie.NewURSEQN(0),
+		ie.NewUsageReportTrigger(ie.UsageReportTrigger{VolumeQuota: true}),
+		ie.NewVolumeMeasurement(ie.Volume{HasTotal: true, Total: 100_000_000}),
+	)
+	raw, err := message.MarshalSessionReportRequest(1, 0xC0FFEE, reportType, []*ie.IE{usageReport})
+	if err != nil {
+		t.Fatalf("MarshalSessionReportRequest: %v", err)
+	}
+	req, err := message.ParseSessionReportRequest(raw)
+	if err != nil {
+		t.Fatalf("ParseSessionReportRequest: %v", err)
+	}
+	if req.MessageType != message.MsgTypeSessionReportRequest {
+		t.Fatalf("MessageType = %d, want %d", req.MessageType, message.MsgTypeSessionReportRequest)
+	}
+	if req.SEID != 0xC0FFEE {
+		t.Fatalf("SEID = %d, want 0xC0FFEE (the CP's own F-SEID)", req.SEID)
+	}
+	if isUsar, _ := req.ReportType.ReportTypeIsUsageReport(); !isUsar {
+		t.Fatalf("ReportType.ReportTypeIsUsageReport() = false, want true")
+	}
+	if len(req.UsageReports) != 1 {
+		t.Fatalf("UsageReports = %d, want 1", len(req.UsageReports))
+	}
+}
+
+func TestParseSessionReportRequest_RejectsUsarWithNoUsageReport(t *testing.T) {
+	raw, err := message.MarshalSessionReportRequest(1, 1, ie.NewReportTypeUsageReport(), nil)
+	if err != nil {
+		t.Fatalf("MarshalSessionReportRequest: %v", err)
+	}
+	if _, err := message.ParseSessionReportRequest(raw); err == nil {
+		t.Fatalf("ParseSessionReportRequest with USAR set and no Usage Report = nil error, want error (C11)")
+	}
+}
+
+func TestParseSessionReportRequest_RejectsMissingReportType(t *testing.T) {
+	h := message.Header{Version: 1, HasSEID: true, SEID: 1, MessageType: message.MsgTypeSessionReportRequest, SequenceNumber: 1}
+	raw, err := message.Marshal(h, nil)
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	if _, err := message.ParseSessionReportRequest(raw); err == nil {
+		t.Fatalf("ParseSessionReportRequest with no Report Type = nil error, want error")
+	}
+}
+
+// TestSessionReportResponseRoundTrip proves the response direction.
+func TestSessionReportResponseRoundTrip(t *testing.T) {
+	raw, err := message.MarshalSessionReportResponse(1, 0xC0FFEE, ie.CauseRequestAccepted)
+	if err != nil {
+		t.Fatalf("MarshalSessionReportResponse: %v", err)
+	}
+	resp, err := message.ParseSessionReportResponse(raw)
+	if err != nil {
+		t.Fatalf("ParseSessionReportResponse: %v", err)
+	}
+	if resp.SEID != 0xC0FFEE {
+		t.Fatalf("SEID = %d, want 0xC0FFEE", resp.SEID)
+	}
+	cause, err := resp.Cause.CauseValue()
+	if err != nil || cause != ie.CauseRequestAccepted {
+		t.Fatalf("Cause = %d err=%v, want CauseRequestAccepted", cause, err)
+	}
+}
+
+// FuzzParseSessionReportRequest (Stage C Phase 10, C20) —
+// ParseSessionReportRequest is a new public parser of untrusted PFCP wire
+// input (the UPF is untrusted from the SMF's perspective, same as every
+// other inbound PFCP parser in this package).
+func FuzzParseSessionReportRequest(f *testing.F) {
+	usageReport := ie.NewUsageReport(
+		ie.NewURRID(1),
+		ie.NewURSEQN(0),
+		ie.NewUsageReportTrigger(ie.UsageReportTrigger{VolumeThreshold: true, VolumeQuota: true}),
+		ie.NewVolumeMeasurement(ie.Volume{HasTotal: true, Total: 42}),
+	)
+	seeds := [][]byte{}
+	if raw, err := message.MarshalSessionReportRequest(1, 0xC0FFEE, ie.NewReportTypeUsageReport(), []*ie.IE{usageReport}); err == nil {
+		seeds = append(seeds, raw)
+	}
+	if raw, err := message.MarshalSessionReportRequest(1, 1, ie.NewReportTypeUsageReport(), nil); err == nil {
+		seeds = append(seeds, raw)
+	}
+	seeds = append(seeds, []byte{}, []byte{0x21, 56, 0, 4, 0, 0, 0, 0})
+	for _, s := range seeds {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("ParseSessionReportRequest panicked on % x: %v", data, r)
+			}
+		}()
+		_, _ = message.ParseSessionReportRequest(data)
 	})
 }

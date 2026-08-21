@@ -24,6 +24,17 @@ type Config struct {
 	API       APIConfig       `yaml:"api"`
 	Metrics   MetricsConfig   `yaml:"metrics"`
 	Shutdown  ShutdownConfig  `yaml:"shutdown"`
+	Charging  ChargingConfig  `yaml:"charging"`
+}
+
+// ChargingConfig controls URR usage-report polling (Stage C Phase 10,
+// internal/upf/pfcpserver.RunURRPolling) — see that method's doc comment
+// for the polling/reporting model.
+type ChargingConfig struct {
+	// URRPollIntervalSeconds is how often this UPF checks every session's
+	// URR byte counters against their configured Volume Quota. Defaults
+	// to 10 if 0 (Default()).
+	URRPollIntervalSeconds int `yaml:"urr_poll_interval_seconds"`
 }
 
 // DataplaneConfig configures the XDP/eBPF dataplane (Stage A Phase 4,
@@ -101,9 +112,6 @@ func (d DataplaneConfig) SGiNetworkInstances() []string {
 
 type UPFConfig struct {
 	NodeID string `yaml:"node_id"`
-	// StateDir is the directory for persisted runtime state. Defaults to
-	// /var/lib/vectorcore-upf if empty.
-	StateDir string `yaml:"state_dir"`
 }
 
 // PFCPConfig configures the UPF's PFCP server (Stage A Phase 3,
@@ -163,6 +171,7 @@ func Default() *Config {
 		API:      APIConfig{Listen: "0.0.0.0:8081"},
 		Metrics:  MetricsConfig{Listen: "0.0.0.0:9091"},
 		Shutdown: ShutdownConfig{TimeoutSeconds: 5},
+		Charging: ChargingConfig{URRPollIntervalSeconds: 10},
 	}
 }
 
@@ -187,6 +196,9 @@ func (c *Config) validate() error {
 	}
 	if c.Shutdown.TimeoutSeconds <= 0 {
 		return fmt.Errorf("shutdown.timeout_seconds must be positive")
+	}
+	if c.Charging.URRPollIntervalSeconds <= 0 {
+		return fmt.Errorf("charging.urr_poll_interval_seconds must be positive")
 	}
 	if c.Dataplane.AttachOnStart {
 		if c.Dataplane.S5UIfname == "" {

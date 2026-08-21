@@ -45,6 +45,24 @@ func (a *Allocator) Alloc() (uint32, error) {
 	return 0, fmt.Errorf("teid: allocator exhausted after 1024 attempts")
 }
 
+// Reserve marks t as allocated without generating it, for recompiling
+// previously allocated TEIDs from persisted PFCP state on restart (Stage A
+// Phase 6) so a subsequent Alloc cannot hand out a value already in use by
+// a restored session. Returns false if t is already reserved (collision)
+// or zero.
+func (a *Allocator) Reserve(t uint32) bool {
+	if t == 0 {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if _, exists := a.used[t]; exists {
+		return false
+	}
+	a.used[t] = struct{}{}
+	return true
+}
+
 // Free releases a previously allocated TEID back to the pool.
 func (a *Allocator) Free(t uint32) {
 	if t == 0 {

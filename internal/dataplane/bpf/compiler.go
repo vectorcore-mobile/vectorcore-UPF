@@ -63,15 +63,20 @@ type ulOp struct {
 	ueIP      netip.Addr
 	action    uint8
 	counterID uint32
+	qer       QER
 }
 
 type dlOp struct {
-	ueIP      netip.Addr
-	sgwTEID   uint32
-	sgwIP     netip.Addr
-	localIP   netip.Addr
-	action    uint8
-	counterID uint32
+	ueIP             netip.Addr
+	filter           DLFilter
+	sgwTEID          uint32
+	sgwIP            netip.Addr
+	localIP          netip.Addr
+	action           uint8
+	counterID        uint32
+	qer              QER
+	innerDSCPEnabled bool
+	innerDSCPValue   uint8
 }
 
 type sessionPlan struct {
@@ -122,11 +127,57 @@ func ruleCounterID(upSEID uint64, pdrID uint16) uint32 {
 	return h.Sum32()
 }
 
+// RuleCounterID exposes ruleCounterID's (session, PDR) -> BPF counter ID
+// derivation for observability callers (Stage A Phase 6) that need to read
+// a specific PDR's UL/DL packet/byte counters via XDPDataplane.ReadStats
+// without going through a full Compiler.apply cycle.
+func RuleCounterID(upSEID uint64, pdrID uint16) uint32 {
+	return ruleCounterID(upSEID, pdrID)
+}
+
 func actionFromApply(applyAction uint8) uint8 {
 	if applyAction&pfcpie.ApplyActionFORW != 0 {
 		return ActionForward
 	}
 	return ActionDrop // DROP, or unrecognized/unset — fail safe, never silently forward
+}
+
+// qerFor resolves the BPF QER to compile for pdr, from sess's authoritative
+// QER state. A PDR with no associated QER (QERID==0, or the referenced QER
+// wasn't found — should not happen post-validation, but fail open rather
+// than panic) compiles to an always-open, unlimited, unmarked QER — i.e.
+// exactly Stage A's pre-Phase-7 behavior, so a session with no QER concept
+// at all (e.g. a test double) is unaffected.
+//
+// Gate Status and MBR are both per-direction in the wire IE ("in the
+// uplink and/or downlink directions" — TS 29.244 §8.2.7's Gate Status
+// description; §8.2.8's MBR is likewise a UL/DL pair). Each PDR is already
+// direction-specific (an uplink PDR only ever produces an ulOp, a
+// downlink PDR only ever produces a dlOp), so only the matching UL or DL
+// component of the QER applies to it — never an AND/OR of both
+// directions.
+func qerFor(sess *pfcpserver.Session, pdr *pfcpserver.PDR) QER {
+	if pdr.QERID == 0 {
+		return QER{GateOpen: true}
+	}
+	q := sess.QERs[pdr.QERID]
+	if q == nil {
+		return QER{GateOpen: true}
+	}
+	downlink := pdr.SourceInterface == pfcpie.InterfaceCore
+	var out QER
+	if downlink {
+		out.GateOpen = q.Gate.DL == pfcpie.GateOpen
+	} else {
+		out.GateOpen = q.Gate.UL == pfcpie.GateOpen
+	}
+	if q.HasMBR {
+		out.MBRKbps = uint32(q.MBR.UL)
+		if downlink {
+			out.MBRKbps = uint32(q.MBR.DL)
+		}
+	}
+	return out
 }
 
 // planSession is the pure compilation step: PFCP session state in, the set
@@ -141,19 +192,26 @@ func planSession(sess *pfcpserver.Session, localGTPUIP netip.Addr) sessionPlan {
 	for _, pdr := range sess.PDRs {
 		far := sess.FARs[pdr.FARID]
 		counterID := ruleCounterID(sess.UPSEID, pdr.ID)
+		qer := qerFor(sess, pdr)
 
 		switch {
 		case pdr.SourceInterface == pfcpie.InterfaceAccess && pdr.LocalTEID != 0:
 			action := ActionDrop
 			if far != nil {
 				action = actionFromApply(far.ApplyAction)
+				if far.HasTransportLevelMarking {
+					qer.DSCPEnabled = true
+					qer.DSCPValue = far.DSCP
+				}
 			}
-			plan.ul = append(plan.ul, ulOp{teid: pdr.LocalTEID, ueIP: ueIP, action: action, counterID: counterID})
+			plan.ul = append(plan.ul, ulOp{teid: pdr.LocalTEID, ueIP: ueIP, action: action, counterID: counterID, qer: qer})
 
 		case pdr.SourceInterface == pfcpie.InterfaceCore && pdr.UEIP.IsValid():
 			action := ActionDrop
 			var sgwTEID uint32
 			var sgwIP netip.Addr
+			var innerDSCPEnabled bool
+			var innerDSCPValue uint8
 			if far != nil {
 				action = actionFromApply(far.ApplyAction)
 				if far.HasOHC && far.OHCDesc == pfcpie.OHCDescGTPUUDPIPv4 {
@@ -165,10 +223,32 @@ func planSession(sess *pfcpserver.Session, localGTPUIP netip.Addr) sessionPlan {
 					// GTP-U packet with a zero TEID/IP.
 					action = ActionDrop
 				}
+				if far.HasTransportLevelMarking {
+					// Outer (transport) marking per TS 29.244 §8.2.12.
+					qer.DSCPEnabled = true
+					qer.DSCPValue = far.DSCP
+					// Inner (subscriber payload) marking: UPF-local
+					// behavior reusing the same operator-resolved DSCP
+					// value (no separate wire IE exists for it — see
+					// ebpf/xdp_upf_gtpu.c's file header comment).
+					innerDSCPEnabled = true
+					innerDSCPValue = far.DSCP
+				}
+			}
+			filter := DLFilter{}
+			if pdr.HasSDFFilter {
+				// TS 29.244 §8.2.5 SDF Filter, carried in this PDR's PDI —
+				// see internal/pfcp/ie.SDFFilter's doc comment for this
+				// project's scoped-down (protocol, remote port) content.
+				// PFCP's SDF Filter is the authoritative classification
+				// (rule C21); DLFilter is purely its compiled BPF-map-key
+				// projection.
+				filter = DLFilter{HasFilter: true, Protocol: pdr.SDFFilter.Protocol, RemotePort: pdr.SDFFilter.RemotePort}
 			}
 			plan.dl = append(plan.dl, dlOp{
-				ueIP: pdr.UEIP, sgwTEID: sgwTEID, sgwIP: sgwIP, localIP: localGTPUIP,
-				action: action, counterID: counterID,
+				ueIP: pdr.UEIP, filter: filter, sgwTEID: sgwTEID, sgwIP: sgwIP, localIP: localGTPUIP,
+				action: action, counterID: counterID, qer: qer,
+				innerDSCPEnabled: innerDSCPEnabled, innerDSCPValue: innerDSCPValue,
 			})
 
 		default:
@@ -196,16 +276,24 @@ func (c *Compiler) apply(plan sessionPlan) error {
 			continue
 		}
 		record(c.dp.InitStats(op.counterID))
-		record(c.dp.InstallULRule(op.teid, op.ueIP, op.action, op.counterID))
+		record(c.dp.InstallULRule(op.teid, op.ueIP, op.action, op.counterID, op.qer))
 	}
 	for _, op := range plan.dl {
+		// op.filter is the zero DLFilter{} (wildcard) for a PDR with no SDF
+		// Filter — the default bearer's downlink PDR — and a specific
+		// (protocol, remote_port) filter for a dedicated bearer's, per
+		// planSession above. The BPF map's (ue_ip, protocol, remote_port)
+		// key shape and the XDP program's specific-then-wildcard lookup
+		// (ebpf/xdp_upf_gtpu.c) were already in place from Stage B Phase 8;
+		// this fix-up is what actually populates a non-wildcard filter
+		// (docs/compliance/phase8b-downlink-sdf-classification.md).
 		if plan.remove {
-			record(c.dp.RemoveDLRule(op.ueIP))
+			record(c.dp.RemoveDLRule(op.ueIP, op.filter))
 			record(c.dp.RemoveStats(op.counterID))
 			continue
 		}
 		record(c.dp.InitStats(op.counterID))
-		record(c.dp.InstallDLRule(op.ueIP, op.sgwTEID, op.sgwIP, op.localIP, op.action, op.counterID))
+		record(c.dp.InstallDLRule(op.ueIP, op.filter, op.sgwTEID, op.sgwIP, op.localIP, op.action, op.counterID, op.qer, op.innerDSCPEnabled, op.innerDSCPValue))
 	}
 	if firstErr != nil {
 		return fmt.Errorf("bpf: compiler: %w", firstErr)

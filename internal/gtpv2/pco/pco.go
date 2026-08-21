@@ -81,6 +81,28 @@ const (
 	// least significant bit." — a 2-octet big-endian value.
 	IDIPv4LinkMTURequest ContainerID = 0x0010
 	IDIPv4LinkMTU        ContainerID = 0x0010
+
+	// IDPCSCFIPv4Request / IDPCSCFIPv4 = 0x000C (same numeric ID,
+	// direction-dependent name) per TS 24.008 §10.5.6.3.1: MS-to-network
+	// list "000CH (P-CSCF IPv4 Address Request)"; network-to-MS list
+	// "000CH (P-CSCF IPv4 Address)". Quoted body text (response
+	// direction): "When the container identifier indicates P-CSCF IPv4
+	// Address, the container identifier contents field contains one IPv4
+	// address corresponding to the P-CSCF address to be used. When there
+	// is a need to include more than one P-CSCF IPv4 address, then more
+	// logical units with the container identifier indicating P-CSCF IPv4
+	// Address are used. If more than 3 instances of the P-CSCF IPv4
+	// Address logical unit are received by the MS then the MS may ignore
+	// all but the first 3 instances of the P-CSCF IPv4 Address logical
+	// unit received." — same multiple-entries-same-ID shape as DNS, but
+	// with an explicit spec-stated 3-instance practical ceiling (DNS's
+	// own text states no such ceiling).
+	//
+	// P-CSCF IPv6 Address (0x0001) is not implemented — this project has
+	// no IPv6/IPv4v6 PDN type support (Stage E, not yet built), so there
+	// is no PDN context an IPv6 P-CSCF address could ever be offered in.
+	IDPCSCFIPv4Request ContainerID = 0x000C
+	IDPCSCFIPv4        ContainerID = 0x000C
 )
 
 // ConfigProtocolPPP = 0 per TS 24.008 Table 10.5.154/3GPP TS 24.008,
@@ -223,4 +245,12 @@ func NewIPv4LinkMTU(mtu uint16) Entry {
 // address to be used" — one entry per server, 4 raw octets.
 func NewDNSServerIPv4(addr [4]byte) Entry {
 	return Entry{ID: IDDNSServerIPv4, Contents: addr[:]}
+}
+
+// NewPCSCFIPv4 builds a Container entry for IDPCSCFIPv4 per TS 24.008's
+// "contains one IPv4 address corresponding to the P-CSCF address to be
+// used" — one entry per address, 4 raw octets, same shape as
+// NewDNSServerIPv4.
+func NewPCSCFIPv4(addr [4]byte) Entry {
+	return Entry{ID: IDPCSCFIPv4, Contents: addr[:]}
 }

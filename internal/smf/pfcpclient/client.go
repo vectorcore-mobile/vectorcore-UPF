@@ -1,10 +1,10 @@
 // Package pfcpclient implements the SMF's PFCP client-side role per TS
-// 29.244 Rel-15: Association Setup on startup, periodic Heartbeat, and
-// PDR+FAR-only Session Establishment/Deletion driven by the S5/S8-C
-// session lifecycle (internal/smf/s5c). Session Modification is
-// implemented at the wire layer (internal/pfcp/message) and exercised by
-// internal/upf/pfcpserver's tests, but this phase's own session lifecycle
-// never needs to call it — see docs/compliance/phase3-pfcp-layer.md.
+// 29.244 Rel-15: Association Setup on startup, periodic Heartbeat,
+// PDR+FAR+QER+URR Session Establishment/Modification/Deletion driven by
+// the S5/S8-C session lifecycle (internal/smf/gtpc) and Gx RAR handling
+// (internal/smf/gx), plus one UP-function-initiated exception — Session
+// Report Request (Stage C Phase 10, see ReportHandler) — which this
+// Client receives and acknowledges rather than sends.
 package pfcpclient
 
 import (
@@ -26,6 +26,18 @@ import (
 // per TS 29.244 Rel-15 §8.2.65's reference to IETF RFC 5905 clause 6.
 const ntpEpochOffset = 2208988800
 
+// ReportHandler is the seam a Client's caller implements to act on a PFCP
+// Session Report Request's Usage Report(s) (Stage C Phase 10) — as of
+// Stage C Phase 10b, cmd/vectorcore-smf/main.go's installed handler feeds
+// this into a real Gy CCR-U (see docs/compliance/phase10b-gy-ocs-client.md).
+// cpSEID identifies the session (this Client's own F-SEID from Session
+// Establishment) — see session.Manager.GetByCPSEID, added in Phase 10b for
+// exactly this correlation. May be nil, in which case inbound Session
+// Report Requests are still parsed and acknowledged (Cause=Accepted) but no
+// caller-side action is taken — same "nil dependency = feature inert, not
+// broken" convention used elsewhere in this project.
+type ReportHandler func(cpSEID uint64, usageReports []*ie.IE)
+
 // Client is the SMF's PFCP client toward the UPF.
 type Client struct {
 	conn      *transport.Conn
@@ -35,6 +47,8 @@ type Client struct {
 	startTime uint32 // NTP seconds, per TS 29.244 §8.2.65
 
 	associated atomic.Bool
+
+	reportHandler ReportHandler // nil until SetReportHandler is called (Stage C Phase 10)
 }
 
 // New creates a PFCP client bound to listen and targeting the UPF at
@@ -49,13 +63,51 @@ func New(listen string, t1Seconds, n1 int, localIP netip.Addr, upfAddrStr string
 		_ = conn.Close()
 		return nil, fmt.Errorf("pfcpclient: resolve UPF address %q: %w", upfAddrStr, err)
 	}
-	return &Client{
+	c := &Client{
 		conn:      conn,
 		log:       log,
 		localIP:   localIP,
 		upfAddr:   upfAddr,
 		startTime: uint32(time.Now().Unix() + ntpEpochOffset),
-	}, nil
+	}
+	// The UPF is the only PFCP peer this Client ever talks to, and it is
+	// the only originator of an unsolicited (UP-function-initiated)
+	// request — Session Report Request (Stage C Phase 10). Every other
+	// PFCP exchange this Client performs is request/response with this
+	// Client as the initiator, handled by transport.Conn.Send's own
+	// response-matching, not this Handler.
+	conn.SetHandler(c.handleInbound)
+	return c, nil
+}
+
+// SetReportHandler installs the callback invoked for each Usage Report in
+// an inbound Session Report Request (Stage C Phase 10) — see
+// ReportHandler's doc comment.
+func (c *Client) SetReportHandler(h ReportHandler) {
+	c.reportHandler = h
+}
+
+func (c *Client) handleInbound(conn *transport.Conn, addr *net.UDPAddr, hdr message.Header, raw []byte) {
+	if hdr.MessageType != message.MsgTypeSessionReportRequest {
+		c.log.Warn("pfcpclient: unexpected inbound PFCP message type", "from", addr, "msg_type", hdr.MessageType)
+		return
+	}
+	req, err := message.ParseSessionReportRequest(raw)
+	if err != nil {
+		c.log.Warn("pfcpclient: failed to parse Session Report Request", "from", addr, "error", err)
+		return
+	}
+	if c.reportHandler != nil {
+		c.reportHandler(req.SEID, req.UsageReports)
+	}
+	resp, err := message.MarshalSessionReportResponse(req.SequenceNumber, req.SEID, ie.CauseRequestAccepted)
+	if err != nil {
+		c.log.Error("pfcpclient: failed to marshal Session Report Response", "error", err)
+		return
+	}
+	if err := conn.Reply(addr, resp); err != nil {
+		c.log.Warn("pfcpclient: failed to send Session Report Response", "to", addr, "error", err)
+	}
 }
 
 // Serve runs the PFCP receive loop until ctx is cancelled. Per rule C9,
@@ -158,12 +210,12 @@ type EstablishResult struct {
 	CreatedPDRs []*ie.IE
 }
 
-func (c *Client) EstablishSession(ctx context.Context, cpSEID uint64, createPDRs, createFARs []*ie.IE) (*EstablishResult, error) {
+func (c *Client) EstablishSession(ctx context.Context, cpSEID uint64, createPDRs, createFARs, createQERs, createURRs []*ie.IE) (*EstablishResult, error) {
 	if !c.associated.Load() {
 		return nil, fmt.Errorf("pfcpclient: no established PFCP association with %s", c.upfAddr)
 	}
 	seq := c.conn.AllocSeq()
-	raw, err := message.MarshalSessionEstablishmentRequest(seq, ie.NewNodeIDIPv4(c.localIP), ie.NewFSEID(cpSEID, c.localIP), createPDRs, createFARs)
+	raw, err := message.MarshalSessionEstablishmentRequest(seq, ie.NewNodeIDIPv4(c.localIP), ie.NewFSEID(cpSEID, c.localIP), createPDRs, createFARs, createQERs, createURRs)
 	if err != nil {
 		return nil, fmt.Errorf("pfcpclient: marshal Session Establishment Request: %w", err)
 	}
@@ -234,6 +286,116 @@ func (c *Client) ModifySession(ctx context.Context, upSEID uint64, updateFARs []
 	cause, _ := resp.Cause.CauseValue()
 	if cause != ie.CauseRequestAccepted {
 		return fmt.Errorf("pfcpclient: Session Modification rejected by %s: cause=%d", c.upfAddr, cause)
+	}
+	return nil
+}
+
+// UpdateQER sends a PFCP Session Modification Request carrying a single
+// Update QER (Stage C Phase 9b — RAR-driven default-bearer QoS
+// re-provisioning), per TS 29.244 Rel-15 §7.5.4/§7.5.5, Table 7.5.4.5-1.
+func (c *Client) UpdateQER(ctx context.Context, upSEID uint64, updateQER *ie.IE) error {
+	seq := c.conn.AllocSeq()
+	raw, err := message.MarshalSessionModificationRequestFull(seq, upSEID, message.SessionModificationRequestParams{
+		UpdateQERs: []*ie.IE{updateQER},
+	})
+	if err != nil {
+		return fmt.Errorf("pfcpclient: marshal Session Modification Request (update QER): %w", err)
+	}
+	respRaw, err := c.conn.Send(ctx, c.upfAddr, raw)
+	if err != nil {
+		return fmt.Errorf("pfcpclient: send Session Modification Request (update QER): %w", err)
+	}
+	resp, err := message.ParseSessionModificationResponse(respRaw)
+	if err != nil {
+		return fmt.Errorf("pfcpclient: parse Session Modification Response (update QER): %w", err)
+	}
+	cause, _ := resp.Cause.CauseValue()
+	if cause != ie.CauseRequestAccepted {
+		return fmt.Errorf("pfcpclient: update-QER Session Modification rejected by %s: cause=%d", c.upfAddr, cause)
+	}
+	return nil
+}
+
+// UpdateURR sends a PFCP Session Modification Request carrying a single
+// Update URR (Stage C Phase 10b — Gy CCA-U quota renewal re-provisioning
+// an existing URR's Volume Quota after a Session Report), per TS 29.244
+// Rel-15 §7.5.4/§7.5.5, Table 7.5.4.4. Mirrors UpdateQER's shape exactly.
+func (c *Client) UpdateURR(ctx context.Context, upSEID uint64, updateURR *ie.IE) error {
+	seq := c.conn.AllocSeq()
+	raw, err := message.MarshalSessionModificationRequestFull(seq, upSEID, message.SessionModificationRequestParams{
+		UpdateURRs: []*ie.IE{updateURR},
+	})
+	if err != nil {
+		return fmt.Errorf("pfcpclient: marshal Session Modification Request (update URR): %w", err)
+	}
+	respRaw, err := c.conn.Send(ctx, c.upfAddr, raw)
+	if err != nil {
+		return fmt.Errorf("pfcpclient: send Session Modification Request (update URR): %w", err)
+	}
+	resp, err := message.ParseSessionModificationResponse(respRaw)
+	if err != nil {
+		return fmt.Errorf("pfcpclient: parse Session Modification Response (update URR): %w", err)
+	}
+	cause, _ := resp.Cause.CauseValue()
+	if cause != ie.CauseRequestAccepted {
+		return fmt.Errorf("pfcpclient: update-URR Session Modification rejected by %s: cause=%d", c.upfAddr, cause)
+	}
+	return nil
+}
+
+// AddBearerRules sends a PFCP Session Modification Request carrying
+// Create PDR/FAR/QER (Stage B Phase 8 — dedicated bearer add), per TS
+// 29.244 Rel-15 §7.5.4/§7.5.5 Table 7.5.4.1-1. Mirrors
+// vectorcore-sgw's own pfcpclient.AddBearerRulesOnPeer naming/shape (see
+// docs/compliance/phase8-dedicated-bearers-tft.md's C22 pass). Returns the
+// UPF's Created PDR IEs so the caller can extract the newly allocated
+// uplink F-TEID, same pattern as EstablishSession's CreatedPDRs.
+func (c *Client) AddBearerRules(ctx context.Context, upSEID uint64, createPDRs, createFARs, createQERs []*ie.IE) ([]*ie.IE, error) {
+	seq := c.conn.AllocSeq()
+	raw, err := message.MarshalSessionModificationRequestFull(seq, upSEID, message.SessionModificationRequestParams{
+		CreatePDRs: createPDRs, CreateFARs: createFARs, CreateQERs: createQERs,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("pfcpclient: marshal Session Modification Request (add bearer): %w", err)
+	}
+	respRaw, err := c.conn.Send(ctx, c.upfAddr, raw)
+	if err != nil {
+		return nil, fmt.Errorf("pfcpclient: send Session Modification Request (add bearer): %w", err)
+	}
+	resp, err := message.ParseSessionModificationResponse(respRaw)
+	if err != nil {
+		return nil, fmt.Errorf("pfcpclient: parse Session Modification Response (add bearer): %w", err)
+	}
+	cause, _ := resp.Cause.CauseValue()
+	if cause != ie.CauseRequestAccepted {
+		return nil, fmt.Errorf("pfcpclient: add-bearer Session Modification rejected by %s: cause=%d", c.upfAddr, cause)
+	}
+	return resp.CreatedPDRs, nil
+}
+
+// RemoveBearerRules sends a PFCP Session Modification Request carrying
+// Remove PDR/FAR/QER (Stage B Phase 8 — dedicated bearer removal without
+// tearing down the whole PFCP session), mirroring
+// vectorcore-sgw's pfcpclient.RemoveBearerRulesOnPeer.
+func (c *Client) RemoveBearerRules(ctx context.Context, upSEID uint64, removePDRs, removeFARs, removeQERs []*ie.IE) error {
+	seq := c.conn.AllocSeq()
+	raw, err := message.MarshalSessionModificationRequestFull(seq, upSEID, message.SessionModificationRequestParams{
+		RemovePDRs: removePDRs, RemoveFARs: removeFARs, RemoveQERs: removeQERs,
+	})
+	if err != nil {
+		return fmt.Errorf("pfcpclient: marshal Session Modification Request (remove bearer): %w", err)
+	}
+	respRaw, err := c.conn.Send(ctx, c.upfAddr, raw)
+	if err != nil {
+		return fmt.Errorf("pfcpclient: send Session Modification Request (remove bearer): %w", err)
+	}
+	resp, err := message.ParseSessionModificationResponse(respRaw)
+	if err != nil {
+		return fmt.Errorf("pfcpclient: parse Session Modification Response (remove bearer): %w", err)
+	}
+	cause, _ := resp.Cause.CauseValue()
+	if cause != ie.CauseRequestAccepted {
+		return fmt.Errorf("pfcpclient: remove-bearer Session Modification rejected by %s: cause=%d", c.upfAddr, cause)
 	}
 	return nil
 }

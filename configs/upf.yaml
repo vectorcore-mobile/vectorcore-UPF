@@ -1,6 +1,5 @@
 upf:
   node_id: "upf-1"
-  state_dir: "/var/lib/vectorcore-upf"
 
 # PFCP server (Stage A Phase 3, internal/upf/pfcpserver).
 pfcp:

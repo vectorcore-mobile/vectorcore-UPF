@@ -18,6 +18,7 @@ import (
 	"vectorcore-upf/internal/log"
 	"vectorcore-upf/internal/metrics"
 	"vectorcore-upf/internal/pfcp/transport"
+	upfmetrics "vectorcore-upf/internal/upf/metrics"
 	"vectorcore-upf/internal/upf/pfcpserver"
 )
 
@@ -125,6 +126,7 @@ func main() {
 	// docs/compliance/phase4-xdp-ebpf-dataplane.md) and this keeps the
 	// rest of the UPF (PFCP, session state, API/metrics) usable there.
 	var dp *bpf.XDPDataplane
+	var compiler *bpf.Compiler
 	if cfg.Dataplane.AttachOnStart {
 		sgiIfnames := cfg.Dataplane.SGiIfnames()
 		dp, err = bpf.NewWithMode(cfg.Dataplane.S5UIfname, sgiIfnames, cfg.Dataplane.MapMaxEntries, cfg.Dataplane.DriverMode)
@@ -137,7 +139,8 @@ func main() {
 			logger.Error("UPF: XDP dataplane config failed", "error", err)
 			os.Exit(1)
 		}
-		pfcpSrv.SetCompiler(bpf.NewCompiler(dp, nodeIP, logger.Logger))
+		compiler = bpf.NewCompiler(dp, nodeIP, logger.Logger)
+		pfcpSrv.SetCompiler(compiler)
 		logger.Info("UPF: XDP dataplane attached",
 			"s5u_ifname", cfg.Dataplane.S5UIfname, "sgi_ifnames", sgiIfnames,
 			"driver_mode", cfg.Dataplane.DriverMode, "shared_interface", dp.SharedInterface())
@@ -145,17 +148,36 @@ func main() {
 		logger.Warn("UPF: dataplane.attach_on_start is false — PFCP sessions will be established with no fast-path dataplane behind them")
 	}
 
+	// Prometheus PFCP session/rule/peer observability (Stage A Phase 6).
+	// statsReader stays a nil interface (not a nil *bpf.XDPDataplane) when
+	// no dataplane is attached, so upfmetrics.Collector's nil check works
+	// correctly — see StatsReader's doc comment.
+	var statsReader upfmetrics.StatsReader
+	if dp != nil {
+		statsReader = dp
+	}
+	metricsSrv.Registry().MustRegister(upfmetrics.New(pfcpSrv, statsReader, bpf.RuleCounterID))
+
+	// Stage C Phase 10: URR usage-report polling needs the same
+	// statsReader/counter-ID function as the metrics collector above, plus
+	// pfcpSrv's own outbound-capable Conn (set below, once the Serve loop
+	// is running — rule C9).
+	if pfcpStatsReader, ok := any(statsReader).(pfcpserver.StatsReader); ok {
+		pfcpSrv.SetStatsReader(pfcpStatsReader, bpf.RuleCounterID)
+	}
+
 	pfcpConn.SetHandler(pfcpSrv.Handle)
 	// C9: Serve loop must be running before any outbound Send() calls
-	// reach this Conn. This phase's UPF never calls Send (server-side
-	// only), but starting Serve here keeps the liveness invariant true
-	// from the moment the listener exists, matching cmd/vectorcore-smf's
-	// S5/S8-C listener pattern.
+	// reach this Conn — both this UPF's Session Report Request (Stage C
+	// Phase 10, pfcpSrv.SetConn/RunURRPolling below) and any future
+	// UPF-initiated request depend on this.
 	go func() {
 		if err := pfcpConn.Serve(ctx); err != nil {
 			logger.Error("PFCP serve error", "error", err)
 		}
 	}()
+	pfcpSrv.SetConn(pfcpConn)
+	go pfcpSrv.RunURRPolling(ctx, time.Duration(cfg.Charging.URRPollIntervalSeconds)*time.Second)
 
 	// The XDP/eBPF dataplane (PDR/FAR/QER compiler, map lifecycle, GTP-U
 	// encap/decap) is added by Stage A Phase 4 per CLAUDE.md. This phase's

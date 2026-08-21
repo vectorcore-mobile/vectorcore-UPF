@@ -58,7 +58,7 @@ func TestClientServer_AssociateEstablishModifyDelete(t *testing.T) {
 	if c.Associated() {
 		t.Fatal("client reports associated before Associate() was called")
 	}
-	if _, err := c.EstablishSession(context.Background(), 1, nil, nil); err == nil {
+	if _, err := c.EstablishSession(context.Background(), 1, nil, nil, nil, nil); err == nil {
 		t.Fatal("EstablishSession succeeded with no established association")
 	}
 
@@ -91,7 +91,7 @@ func TestClientServer_AssociateEstablishModifyDelete(t *testing.T) {
 
 	estCtx, estCancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer estCancel()
-	result, err := c.EstablishSession(estCtx, 0xC0FFEE, []*ie.IE{createPDR1, createPDR2}, []*ie.IE{createFAR1, createFAR2})
+	result, err := c.EstablishSession(estCtx, 0xC0FFEE, []*ie.IE{createPDR1, createPDR2}, []*ie.IE{createFAR1, createFAR2}, nil, nil)
 	if err != nil {
 		t.Fatalf("EstablishSession: %v", err)
 	}
@@ -180,7 +180,7 @@ func TestServer_SessionEstablishment_RejectedWithoutAssociation(t *testing.T) {
 	createPDR := ie.NewCreatePDR(ie.NewPDRID(1), ie.NewPrecedence(1),
 		ie.NewPDI(ie.NewSourceInterface(ie.InterfaceAccess), ie.NewFTEIDChoose()), ie.NewFARID(1))
 	createFAR := ie.NewCreateFAR(ie.NewFARID(1), ie.NewApplyAction(ie.ApplyActionFORW))
-	reqRaw, err := message.MarshalSessionEstablishmentRequest(raw.AllocSeq(), ie.NewNodeIDIPv4(localIP), ie.NewFSEID(1, localIP), []*ie.IE{createPDR}, []*ie.IE{createFAR})
+	reqRaw, err := message.MarshalSessionEstablishmentRequest(raw.AllocSeq(), ie.NewNodeIDIPv4(localIP), ie.NewFSEID(1, localIP), []*ie.IE{createPDR}, []*ie.IE{createFAR}, nil, nil)
 	if err != nil {
 		t.Fatalf("MarshalSessionEstablishmentRequest: %v", err)
 	}

@@ -224,11 +224,30 @@ func boolToU8(v bool) uint8 {
 	return 0
 }
 
+// QER is the per-rule QoS Enforcement state a Compiler compiles into a BPF
+// map entry (Stage B Phase 7): Gate Status and MBR (kbps) come from PFCP
+// QER state (TS 29.244 §8.2.7/§8.2.8); DSCPEnabled/DSCPValue is this
+// project's locally-resolved QCI-driven marking (internal/smf/policy) —
+// see ebpf/xdp_upf_gtpu.c's file header comment for why there is no wire
+// IE for the latter. The token bucket's own runtime state
+// (tb_tokens/tb_last_ns) is owned entirely by the BPF program and is never
+// set from Go — it always starts zeroed on install.
+type QER struct {
+	GateOpen    bool
+	DSCPEnabled bool
+	DSCPValue   uint8
+	MBRKbps     uint32
+}
+
 // InstallULRule inserts or updates one uplink forwarding rule, keyed by
 // the UPF-allocated local uplink TEID.
-func (d *XDPDataplane) InstallULRule(teid uint32, ueIP netip.Addr, action uint8, counterID uint32) error {
+func (d *XDPDataplane) InstallULRule(teid uint32, ueIP netip.Addr, action uint8, counterID uint32, qer QER) error {
 	key := XdpUpfGtpuUpfUlKey{Teid: teid}
 	val := XdpUpfGtpuUpfUlValue{Action: action, UeIp: ipToU32(ueIP), CounterId: counterID}
+	val.Qer.GateOpen = boolToU8(qer.GateOpen)
+	val.Qer.DscpEnabled = boolToU8(qer.DSCPEnabled)
+	val.Qer.DscpValue = qer.DSCPValue
+	val.Qer.MbrKbps = qer.MBRKbps
 	if err := d.objs.UpfUlMap.Put(key, val); err != nil {
 		return fmt.Errorf("bpf: upf_ul_map put teid=%#x: %w", teid, err)
 	}
@@ -244,10 +263,31 @@ func (d *XDPDataplane) RemoveULRule(teid uint32) error {
 	return nil
 }
 
+// DLFilter is the (protocol, remote port) TFT-derived discriminator that
+// lets more than one downlink rule exist for the same UE IP (Stage B
+// Phase 8 — dedicated bearers). The zero value is the default bearer's
+// wildcard entry — see ebpf/xdp_upf_gtpu.c's struct upf_dl_key comment.
+type DLFilter struct {
+	HasFilter  bool
+	Protocol   uint8
+	RemotePort uint16
+}
+
 // InstallDLRule inserts or updates one downlink forwarding rule, keyed by
-// the UE's IPv4 address.
-func (d *XDPDataplane) InstallDLRule(ueIP netip.Addr, sgwTEID uint32, sgwIP, localIP netip.Addr, action uint8, counterID uint32) error {
+// the UE's IPv4 address plus filter (Stage B Phase 8 — the zero DLFilter
+// is the default bearer's wildcard entry; a dedicated bearer's entry
+// carries its TFT's protocol/remote-port). qer governs Gate/MBR policing
+// and outer (transport-level) marking; innerDSCPEnabled/innerDSCPValue
+// governs the separate inner (subscriber payload) marking — see
+// ebpf/xdp_upf_gtpu.c's file header comment for why downlink has two
+// independent marking points and uplink has only one
+// (QER.DSCPEnabled/DSCPValue).
+func (d *XDPDataplane) InstallDLRule(ueIP netip.Addr, filter DLFilter, sgwTEID uint32, sgwIP, localIP netip.Addr, action uint8, counterID uint32, qer QER, innerDSCPEnabled bool, innerDSCPValue uint8) error {
 	key := XdpUpfGtpuUpfDlKey{UeIp: ipToU32(ueIP)}
+	if filter.HasFilter {
+		key.Protocol = filter.Protocol
+		key.RemotePort = hostU16ToBE(filter.RemotePort)
+	}
 	val := XdpUpfGtpuUpfDlValue{
 		Action:    action,
 		SgwTeidBe: hostU32ToBE(sgwTEID),
@@ -255,15 +295,27 @@ func (d *XDPDataplane) InstallDLRule(ueIP netip.Addr, sgwTEID uint32, sgwIP, loc
 		LocalIp:   ipToU32(localIP),
 		CounterId: counterID,
 	}
+	val.Qer.GateOpen = boolToU8(qer.GateOpen)
+	val.Qer.DscpEnabled = boolToU8(qer.DSCPEnabled)
+	val.Qer.DscpValue = qer.DSCPValue
+	val.Qer.MbrKbps = qer.MBRKbps
+	val.InnerDscpEnabled = boolToU8(innerDSCPEnabled)
+	val.InnerDscpValue = innerDSCPValue
 	if err := d.objs.UpfDlMap.Put(key, val); err != nil {
 		return fmt.Errorf("bpf: upf_dl_map put ue_ip=%s: %w", ueIP, err)
 	}
 	return nil
 }
 
-// RemoveDLRule deletes a downlink rule. Returns nil if not present.
-func (d *XDPDataplane) RemoveDLRule(ueIP netip.Addr) error {
-	err := d.objs.UpfDlMap.Delete(XdpUpfGtpuUpfDlKey{UeIp: ipToU32(ueIP)})
+// RemoveDLRule deletes a downlink rule matching ueIP+filter. Returns nil
+// if not present.
+func (d *XDPDataplane) RemoveDLRule(ueIP netip.Addr, filter DLFilter) error {
+	key := XdpUpfGtpuUpfDlKey{UeIp: ipToU32(ueIP)}
+	if filter.HasFilter {
+		key.Protocol = filter.Protocol
+		key.RemotePort = hostU16ToBE(filter.RemotePort)
+	}
+	err := d.objs.UpfDlMap.Delete(key)
 	if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
 		return fmt.Errorf("bpf: upf_dl_map delete ue_ip=%s: %w", ueIP, err)
 	}
@@ -335,6 +387,17 @@ func hostU32ToBE(v uint32) uint32 {
 	var be [4]byte
 	binary.BigEndian.PutUint32(be[:], v)
 	return binary.LittleEndian.Uint32(be[:])
+}
+
+// hostU16ToBE is hostU32ToBE's 16-bit analogue, used for upf_dl_key's
+// remote_port field (Stage B Phase 8) — the XDP program reads a UDP/TCP
+// source port directly off the wire (already network byte order), so the
+// Go-side key must be constructed the same way cilium/ebpf will lay it
+// out in the map for the two to compare equal.
+func hostU16ToBE(v uint16) uint16 {
+	var be [2]byte
+	binary.BigEndian.PutUint16(be[:], v)
+	return binary.LittleEndian.Uint16(be[:])
 }
 
 // Close detaches the XDP programs and releases all kernel BPF resources.

@@ -1,8 +1,13 @@
-// Package ie implements PFCP Information Elements per TS 29.244 Rel-15 §8,
-// scoped to Stage A Phase 3 (PFCP layer): Association Setup, Heartbeat, and
-// PDR+FAR-only Session Establishment/Modification/Deletion. No QER, URR,
-// BAR, or TFT/SDF-related IEs — those are Stage B (dedicated bearers/QoS)
-// and later charging phases, not this one.
+// Package ie implements PFCP Information Elements per TS 29.244 Rel-15 §8.
+// Stage A Phase 3 (PFCP layer) added Association Setup, Heartbeat, and
+// PDR+FAR-only Session Establishment/Modification/Deletion. Stage B Phase
+// 7 added QER (Create QER, QER ID, QER Correlation ID, Gate Status, MBR,
+// GBR, Transport Level Marking) for local PCEF QoS enforcement. Stage B
+// Phase 8's downlink-classification fix-up added SDF Filter (§8.2.5, in a
+// deliberately scoped-down protocol+remote-port form — see SDFFilter's
+// doc comment) so a dedicated bearer's downlink PDR can be told apart from
+// the default bearer's. Still not implemented: URR (usage
+// reporting/charging) and BAR (buffering) — later charging phases.
 //
 // Wire format per §8.1.1 Figure 8.1.1-2 (3GPP-defined IE, Enterprise ID
 // absent): 2-byte Type | 2-byte Length (value octets only) | Value. This
@@ -57,6 +62,33 @@ const (
 	TypeOuterHeaderRemoval         uint16 = 95 // "95 | Outer Header Removal | Extendable / Clause 8.2.64"
 	TypeFARID                      uint16 = 108
 	TypeNetworkInstance            uint16 = 22 // Table 8.1.2-1: "22 | Network Instance | Variable Length / Clause 8.2.4"
+
+	// QER (Stage B Phase 7) per Table 8.1.2-1, extracted from
+	// docs/specs/29244-fa0.docx.
+	TypeCreateQER             uint16 = 7   // "7 | Create QER | Extendable / Table 7.5.2.5-1"
+	TypeGateStatus            uint16 = 25  // "25 | Gate Status | Extendable / Clause 8.2.7 | 1"
+	TypeMBR                   uint16 = 26  // "26 | MBR | Extendable / Clause 8.2.8 | 10"
+	TypeGBR                   uint16 = 27  // "27 | GBR | Extendable / Clause 8.2.9 | 10"
+	TypeQERCorrelationID      uint16 = 28  // "28 | QER Correlation ID | Extendable / Clause 8.2.10 | 4"
+	TypeTransportLevelMarking uint16 = 30  // "30 | Transport Level Marking | Extendable / Clause 8.2.12"
+	TypeQERID                 uint16 = 109 // "109 | QER ID | Extendable / Clause 8.2.75 | 4"
+
+	// TypeRemoveQER (Stage B Phase 8 — dedicated bearer removal) per Table
+	// 8.1.2-1: "18 | Remove QER | Extendable / Table 7.5.4.9". RemovePDR
+	// (15) and RemoveFAR (16) are already defined above (Stage A Phase 3).
+	TypeRemoveQER uint16 = 18
+
+	// TypeUpdateQER (Stage C Phase 9b — RAR-driven default-bearer QoS
+	// re-provisioning) per Table 8.1.2-1: "14 | Update QER | Extendable /
+	// Table 7.5.4.5 | Not Applicable".
+	TypeUpdateQER uint16 = 14
+
+	// TypeSDFFilter (Stage B Phase 8 downlink-classification fix-up) per
+	// Table 8.1.2-1 row 75: "23 | SDF Filter | Extendable / Clause 8.2.5 |
+	// v+2-4". Carried in a PDI (Table 7.5.2.2-2) to classify a downlink
+	// PDR's traffic — see NewSDFFilter's doc comment for this project's
+	// deliberately scoped-down content encoding.
+	TypeSDFFilter uint16 = 23
 )
 
 // Cause values per TS 29.244 Rel-15 §8.2.1 Table 8.2.1-1, extracted from
@@ -140,6 +172,13 @@ const (
 // PDR in this phase's model relies on).
 const (
 	UPFunctionFeaturesFTUP uint8 = 0x10 // Table 8.2.25-1: "5/5 | FTUP | ... F-TEID allocation / release in the UP function is supported" — octet 5 bit 5 = 2^(5-1) = 0x10.
+)
+
+// Gate Status values per TS 29.244 Rel-15 §8.2.7 Tables 8.2.7-1 (UL Gate)
+// and 8.2.7-2 (DL Gate) — the same value set for both directions.
+const (
+	GateOpen   uint8 = 0 // Table 8.2.7-1/8.2.7-2: "OPEN | 0"
+	GateClosed uint8 = 1 // Table 8.2.7-1/8.2.7-2: "CLOSED | 1"
 )
 
 // IE is a decoded PFCP Information Element per TS 29.244 Rel-15 §8.1.1.
@@ -628,6 +667,243 @@ func (i *IE) NetworkInstanceValue() (string, error) {
 	return string(i.Value), nil
 }
 
+// NewQERID builds a QER ID IE per TS 29.244 Rel-15 §8.2.75 Figure 8.2.75-1:
+// type=109, 4-byte unsigned. "It shall contain a QoS Enforcement Rule ID."
+// Used both as the QER's own identifying IE inside a Create QER grouped IE
+// and, per Table 7.5.2.2-1, as an optional child of a Create PDR to
+// associate that PDR with the QER(s) it should be governed by.
+func NewQERID(id uint32) *IE {
+	val := make([]byte, 4)
+	binary.BigEndian.PutUint32(val, id)
+	return &IE{Type: TypeQERID, Value: val}
+}
+
+// QERIDValue decodes a QER ID IE.
+func (i *IE) QERIDValue() (uint32, error) {
+	if i.Type != TypeQERID {
+		return 0, fmt.Errorf("IE type %d is not QER ID (%d)", i.Type, TypeQERID)
+	}
+	if len(i.Value) < 4 {
+		return 0, fmt.Errorf("QER ID IE too short")
+	}
+	return binary.BigEndian.Uint32(i.Value[0:4]), nil
+}
+
+// NewQERCorrelationID builds a QER Correlation ID IE per TS 29.244 Rel-15
+// §8.2.10 Figure 8.2.10-1: type=28, 4-byte unsigned. "dynamically assigned
+// by the CP function... to correlate QERs used in these PFCP sessions" —
+// this codebase does not yet correlate QERs across multiple PFCP sessions
+// of the same APN (that requires the multi-PDN-connection-same-APN case,
+// out of this phase's single-bearer-per-session scope), so this
+// constructor exists for wire-format completeness/future use but is not
+// called by internal/smf/dataplane in this phase.
+func NewQERCorrelationID(id uint32) *IE {
+	val := make([]byte, 4)
+	binary.BigEndian.PutUint32(val, id)
+	return &IE{Type: TypeQERCorrelationID, Value: val}
+}
+
+// QERCorrelationIDValue decodes a QER Correlation ID IE.
+func (i *IE) QERCorrelationIDValue() (uint32, error) {
+	if i.Type != TypeQERCorrelationID {
+		return 0, fmt.Errorf("IE type %d is not QER Correlation ID (%d)", i.Type, TypeQERCorrelationID)
+	}
+	if len(i.Value) < 4 {
+		return 0, fmt.Errorf("QER Correlation ID IE too short")
+	}
+	return binary.BigEndian.Uint32(i.Value[0:4]), nil
+}
+
+// GateStatus holds a decoded Gate Status IE's UL/DL gate values (GateOpen
+// or GateClosed).
+type GateStatus struct {
+	UL uint8
+	DL uint8
+}
+
+// NewGateStatus builds a Gate Status IE per TS 29.244 Rel-15 §8.2.7 Figure
+// 8.2.7-1: type=25, 1-byte value. Octet 5 bit layout (Table 8.2.7-1/
+// 8.2.7-2 read together with the figure): bits 8-5 spare, bits 4-3 = UL
+// Gate, bits 2-1 = DL Gate.
+func NewGateStatus(g GateStatus) *IE {
+	b := ((g.UL & 0x03) << 2) | (g.DL & 0x03)
+	return &IE{Type: TypeGateStatus, Value: []byte{b}}
+}
+
+// GateStatusValue decodes a Gate Status IE.
+func (i *IE) GateStatusValue() (GateStatus, error) {
+	if i.Type != TypeGateStatus {
+		return GateStatus{}, fmt.Errorf("IE type %d is not Gate Status (%d)", i.Type, TypeGateStatus)
+	}
+	if len(i.Value) < 1 {
+		return GateStatus{}, fmt.Errorf("Gate Status IE too short")
+	}
+	return GateStatus{UL: (i.Value[0] >> 2) & 0x03, DL: i.Value[0] & 0x03}, nil
+}
+
+// BitRate holds a decoded MBR or GBR IE's UL/DL values in kbps (1 kbps =
+// 1000 bps), per §8.2.8/§8.2.9's shared "encoded as kilobits per second...
+// in binary value" rule.
+type BitRate struct {
+	UL uint64
+	DL uint64
+}
+
+func marshalBitRate(t uint16, r BitRate) *IE {
+	val := make([]byte, 10)
+	putUint40(val[0:5], r.UL)
+	putUint40(val[5:10], r.DL)
+	return &IE{Type: t, Value: val}
+}
+
+func bitRateValue(i *IE, wantType uint16, name string) (BitRate, error) {
+	if i.Type != wantType {
+		return BitRate{}, fmt.Errorf("IE type %d is not %s (%d)", i.Type, name, wantType)
+	}
+	if len(i.Value) < 10 {
+		return BitRate{}, fmt.Errorf("%s IE too short: %d bytes (need 10)", name, len(i.Value))
+	}
+	return BitRate{UL: getUint40(i.Value[0:5]), DL: getUint40(i.Value[5:10])}, nil
+}
+
+func putUint40(b []byte, v uint64) {
+	b[0] = byte(v >> 32)
+	b[1] = byte(v >> 24)
+	b[2] = byte(v >> 16)
+	b[3] = byte(v >> 8)
+	b[4] = byte(v)
+}
+
+func getUint40(b []byte) uint64 {
+	return uint64(b[0])<<32 | uint64(b[1])<<24 | uint64(b[2])<<16 | uint64(b[3])<<8 | uint64(b[4])
+}
+
+// NewMBR builds an MBR (Maximum Bitrate) IE per TS 29.244 Rel-15 §8.2.8
+// Figure 8.2.8-1: type=26, 10-byte value = 5-byte UL MBR | 5-byte DL MBR,
+// each kbps binary.
+func NewMBR(r BitRate) *IE { return marshalBitRate(TypeMBR, r) }
+
+// MBRValue decodes an MBR IE.
+func (i *IE) MBRValue() (BitRate, error) { return bitRateValue(i, TypeMBR, "MBR") }
+
+// NewGBR builds a GBR (Guaranteed Bitrate) IE per TS 29.244 Rel-15 §8.2.9
+// Figure 8.2.9-1: type=27, same 10-byte UL/DL kbps shape as MBR.
+func NewGBR(r BitRate) *IE { return marshalBitRate(TypeGBR, r) }
+
+// GBRValue decodes a GBR IE.
+func (i *IE) GBRValue() (BitRate, error) { return bitRateValue(i, TypeGBR, "GBR") }
+
+// sdfFilterFlagFD/TTC/SPI/FL/BID are the SDF Filter IE's Octet 5 flag
+// bits, per TS 29.244 Rel-15 §8.2.5: "Bit 1 – FD (Flow Description): If
+// this bit is set to '1', then the Length of Flow Description and the
+// Flow Description fields shall be present" / "Bit 2 – TTC ... Bit 3 –
+// SPI ... Bit 4 – FL ... Bit 5 – BID (Bidirectional SDF Filter) ... Bit 6
+// to 8: Spare, for future use and set to '0'."
+const (
+	sdfFilterFlagFD  uint8 = 0x01
+	sdfFilterFlagTTC uint8 = 0x02
+	sdfFilterFlagSPI uint8 = 0x04
+	sdfFilterFlagFL  uint8 = 0x08
+	sdfFilterFlagBID uint8 = 0x10
+)
+
+// SDFFilter is this project's deliberately scoped-down content for a TS
+// 29.244 §8.2.5 SDF Filter IE: exactly the (protocol, remote port) pair
+// this project already carries end to end elsewhere — internal/gtpv2/tft's
+// Bearer TFT codec (the SMF's static PCC rule -> GTPv2-C encoding) and
+// internal/dataplane/bpf's DLFilter (the UPF's compiled BPF map key). Zero
+// means "match any" for that field, matching DLFilter's own wildcard
+// convention.
+//
+// This is NOT the full 3GPP Flow Description grammar: §8.2.5 states "The
+// Flow Description field, when present, shall be encoded as an
+// OctetString as specified in clause 5.4.2 of 3GPP TS 29.212" (the
+// IPFilterRule text syntax) — TS 29.212 is not yet a local spec (Stage C
+// sources it for Gx) and PFCP here is an internal SMF<->UPF hop with no
+// external peer to interoperate with, so building a full grammar
+// parser/generator now would be scope creep beyond what this fix-up
+// needs. The IE's real wire container (flags octet + Length of Flow
+// Description + Flow Description octets, all per the actual §8.2.5
+// figure) is still used as specified, with only the FD bit ever set and
+// the Flow Description content being this project's own fixed 3-octet
+// (protocol, remote port) encoding — so a real grammar-compliant Flow
+// Description generator/parser can replace just that content's
+// interpretation later without changing this IE's framing or the PDI's
+// use of it.
+type SDFFilter struct {
+	Protocol   uint8
+	RemotePort uint16
+}
+
+// NewSDFFilter builds an SDF Filter IE per TS 29.244 Rel-15 §8.2.5 Figure
+// 8.2.5-1 — see SDFFilter's doc comment for this project's scoped-down
+// Flow Description content.
+func NewSDFFilter(f SDFFilter) *IE {
+	fd := []byte{f.Protocol, byte(f.RemotePort >> 8), byte(f.RemotePort)}
+	v := []byte{sdfFilterFlagFD, byte(len(fd) >> 8), byte(len(fd))}
+	v = append(v, fd...)
+	return &IE{Type: TypeSDFFilter, Value: v}
+}
+
+// SDFFilterValue decodes an SDF Filter IE built by NewSDFFilter. Rejects
+// (rather than silently ignores) any flag bit or Flow Description length
+// outside this project's supported subset — this parses untrusted PFCP
+// wire input (C20), so every rejection path must be a controlled error,
+// never a panic or an out-of-bounds read.
+func (i *IE) SDFFilterValue() (SDFFilter, error) {
+	if i.Type != TypeSDFFilter {
+		return SDFFilter{}, fmt.Errorf("IE type %d is not SDF Filter (%d)", i.Type, TypeSDFFilter)
+	}
+	if len(i.Value) < 1 {
+		return SDFFilter{}, fmt.Errorf("SDF Filter IE too short: no flags octet")
+	}
+	flags := i.Value[0]
+	if flags&sdfFilterFlagFD == 0 {
+		return SDFFilter{}, fmt.Errorf("SDF Filter: FD bit not set (unsupported — this project only builds/parses the Flow-Description form)")
+	}
+	if flags&(sdfFilterFlagTTC|sdfFilterFlagSPI|sdfFilterFlagFL|sdfFilterFlagBID) != 0 {
+		return SDFFilter{}, fmt.Errorf("SDF Filter: TTC/SPI/FL/BID fields not supported (flags=%#02x)", flags)
+	}
+	if len(i.Value) < 3 {
+		return SDFFilter{}, fmt.Errorf("SDF Filter IE too short: no Length of Flow Description")
+	}
+	fdLen := int(i.Value[1])<<8 | int(i.Value[2])
+	fd := i.Value[3:]
+	if len(fd) < fdLen {
+		return SDFFilter{}, fmt.Errorf("SDF Filter: Flow Description truncated: declared %d, have %d", fdLen, len(fd))
+	}
+	fd = fd[:fdLen]
+	if fdLen != 3 {
+		return SDFFilter{}, fmt.Errorf("SDF Filter: unsupported Flow Description length %d (only this project's fixed 3-octet protocol+port encoding is supported)", fdLen)
+	}
+	return SDFFilter{Protocol: fd[0], RemotePort: uint16(fd[1])<<8 | uint16(fd[2])}, nil
+}
+
+// NewTransportLevelMarking builds a Transport Level Marking IE per TS
+// 29.244 Rel-15 §8.2.12 Figure 8.2.12-1: type=30, 2-byte value. "The first
+// octet shall contain the DSCP value in the IPv4 Type-of-Service or the
+// IPv6 Traffic-Class field and the second octet shall contain the
+// ToS/Traffic Class mask field, which shall be set to '0xFC'." dscp is the
+// 6-bit DSCP value (0-63); this codebase always sends the full mask
+// (0xFC), matching "the original ECN bits... are not changed" — this
+// project's UP function never touches ECN.
+func NewTransportLevelMarking(dscp uint8) *IE {
+	return &IE{Type: TypeTransportLevelMarking, Value: []byte{(dscp & 0x3F) << 2, 0xFC}}
+}
+
+// TransportLevelMarkingValue decodes the DSCP value from a Transport Level
+// Marking IE (ignores the mask octet — this codebase only ever sends/
+// expects the fixed 0xFC mask per §8.2.12).
+func (i *IE) TransportLevelMarkingValue() (uint8, error) {
+	if i.Type != TypeTransportLevelMarking {
+		return 0, fmt.Errorf("IE type %d is not Transport Level Marking (%d)", i.Type, TypeTransportLevelMarking)
+	}
+	if len(i.Value) < 1 {
+		return 0, fmt.Errorf("Transport Level Marking IE too short")
+	}
+	return (i.Value[0] >> 2) & 0x3F, nil
+}
+
 // ── Grouped IE constructors ──────────────────────────────────────────────
 
 // NewPDI builds a PDI grouped IE per TS 29.244 Rel-15 Table 7.5.2.2-2,
@@ -674,3 +950,44 @@ func NewUpdateFAR(children ...*IE) *IE { return newGrouped(TypeUpdateFAR, childr
 func NewUpdateForwardingParameters(children ...*IE) *IE {
 	return newGrouped(TypeUpdateForwardingParameters, children...)
 }
+
+// NewCreateQER builds a Create QER grouped IE per TS 29.244 Rel-15 Table
+// 7.5.2.5-1, type=7 (Stage B Phase 7). M: QER ID, Gate Status. C: QER
+// Correlation ID ("shall be present if the UP function is required to
+// correlate the QERs of several PFCP sessions, for APN-AMBR enforcement of
+// multiple UE's PDN connections to the same APN" — not used this phase,
+// see NewQERCorrelationID's doc comment), MBR ("shall be present if an MBR
+// enforcement action shall be applied... For EPC, this IE may be set to
+// the value of: the APN-AMBR, for a QER that is referenced by all the PDRs
+// of the non-GBR bearers of a PDN connection" — exactly this codebase's
+// usage, see internal/smf/dataplane), GBR ("shall be present if a GBR has
+// been authorized" — set for a dedicated GBR bearer's QER as of Stage B
+// Phase 8, see internal/smf/dataplane's dedicated-bearer provisioning).
+func NewCreateQER(children ...*IE) *IE { return newGrouped(TypeCreateQER, children...) }
+
+// NewRemovePDR builds a Remove PDR grouped IE per TS 29.244 Rel-15 Table
+// 7.5.4.6-1, type=15 (Stage B Phase 8 — dedicated bearer removal). M: PDR
+// ID — "this IE shall contain the PDR Rule which is requested to be
+// removed" (Table 7.5.4.1-1's condition text for this IE within a Session
+// Modification Request).
+func NewRemovePDR(children ...*IE) *IE { return newGrouped(TypeRemovePDR, children...) }
+
+// NewRemoveFAR builds a Remove FAR grouped IE per TS 29.244 Rel-15 Table
+// 7.5.4.7, type=16 (Stage B Phase 8). M: FAR ID.
+func NewRemoveFAR(children ...*IE) *IE { return newGrouped(TypeRemoveFAR, children...) }
+
+// NewRemoveQER builds a Remove QER grouped IE per TS 29.244 Rel-15 Table
+// 7.5.4.9, type=18 (Stage B Phase 8). M: QER ID.
+func NewRemoveQER(children ...*IE) *IE { return newGrouped(TypeRemoveQER, children...) }
+
+// NewUpdateQER builds an Update QER grouped IE per TS 29.244 Rel-15 Table
+// 7.5.4.5-1, type=14 (Stage C Phase 9b — RAR-driven default-bearer QoS
+// re-provisioning). M: QER ID ("This IE shall uniquely identify the QER
+// among all the QRs configured for that PFCP session"). C: Gate Status
+// ("shall be present if the Gate Status needs to be modified"), Maximum
+// Bitrate ("shall be present if an MBR enforcement action ... need[s] to
+// be modified"), Guaranteed Bitrate (same pattern) — this codebase only
+// ever sends the subset that actually changed, per the table's shared
+// NOTE: "The IEs which do not need to be modified shall not be included
+// in the Update QER IE."
+func NewUpdateQER(children ...*IE) *IE { return newGrouped(TypeUpdateQER, children...) }

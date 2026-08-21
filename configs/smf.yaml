@@ -5,18 +5,25 @@ smf:
     # Keep MCC/MNC quoted so leading zeroes are preserved.
     mcc: "311"
     mnc: "435"
-  # Directory for persisted runtime state (recovery counter, session/lease store).
+  # Directory for persisted runtime state (the GTPv2-C restart counter).
   state_dir: "/var/lib/vectorcore-upf"
   # Control-plane IP advertised in Sender F-TEID IEs on the GTPv2-C S5/S8-C
   # access front-end (TS 29.274 §8.22) — the PGW S5/S8-C F-TEID (instance
   # 1) in the Create Session Response.
   control_plane_ip: "127.0.0.1"
 
-# GTPv2-C S5/S8-C access front-end (the role TS 29.274 calls PGW-C toward
-# an LTE SGW). Stage A Phase 1 (wire layer: Echo), Phase 2 (session
-# lifecycle: Create/Modify/Delete Session), and Phase 3 (PFCP-backed
-# dataplane provisioning) all live here.
+# GTPv2-C access front-end — ONE shared listener (internal/smf/gtpc)
+# serving every access type this SMF terminates: S5/S8-C (the role TS
+# 29.274 calls PGW-C toward an LTE SGW), S2b (untrusted WLAN/VoWiFi via an
+# ePDG, TS 23.402), and S2a (trusted WLAN via a TWAN/TWAG, TS 23.402).
+# Dispatch is by the peer's own declared F-TEID Interface Type read from
+# each Create Session Request's Sender F-TEID IE, not by port — see
+# docs/compliance/gtpc-consolidation-and-collision-key-fix.md.
 gtpc:
+  # s5c is the one shared socket's listen address/timers — the name is
+  # kept for continuity with Stage A's config layout; it is no longer
+  # S5/S8-C-specific (S2b/S2a traffic arrives here too, whenever enabled
+  # below).
   s5c:
     listen: "0.0.0.0:2123"
     timers:
@@ -24,6 +31,14 @@ gtpc:
       t3_response_seconds: 3
       # Maximum retransmission count before a request is considered failed.
       n3_requests: 5
+  # S2b (Stage D Phase 11) — untrusted WLAN/VoWiFi access via an ePDG (TS
+  # 23.402), accepted on the shared listener above when enabled.
+  s2b:
+    enabled: false
+  # S2a (Stage D Phase 12) — trusted WLAN via a TWAN/TWAG (TS 23.402),
+  # accepted on the shared listener above when enabled.
+  s2a:
+    enabled: false
 
 # APN profiles. Per CLAUDE.md rule C2, the SMF (unlike the APN-agnostic
 # SGW) owns this configuration. A Create Session Request for an APN not
@@ -46,6 +61,67 @@ apns:
       - "8.8.8.8"
       - "8.8.4.4"
     mtu: 1400
+    # P-CSCF (IMS/VoLTE) IPv4 addresses, offered via the PCO container
+    # (container ID 0x000C) when the UE requests them. Optional, up to 3
+    # (TS 24.008 §10.5.6.3.1's own stated ceiling). P-CSCF IPv6 (0x0001)
+    # is not implemented — no IPv6/IPv4v6 PDN type support yet (Stage E).
+    pcscf:
+      - "192.0.2.10"
+      - "192.0.2.11"
+    # Static local PCEF policy (Stage B Phase 7, internal/smf/policy) —
+    # SMF-local config only, never a PCRF. AMBR ceilings cap (not
+    # replace) whatever MBR the SGW/MME signaled, per TS 23.401 §4.7.3's
+    # "the PDN GW, based on local policy" clause. dscp_by_qci marks
+    # bearers using that QCI, both on the outer GTP-U header (TS 29.244
+    # §8.2.12) and, as UPF-local behavior, the inner subscriber packet —
+    # a QCI not listed gets no marking; there is no built-in default
+    # table (TS 23.401 §4.7.5's NOTE: static PCEF policy "is not subject
+    # to standardization").
+    pcc:
+      ambr_kbps_ul: 50000
+      ambr_kbps_dl: 100000
+      dscp_by_qci:
+        5: 46 # IMS Signalling -> EF
+        9: 0  # default bearer, non-privileged -> best effort
+      # Static dedicated-bearer trigger (Stage B Phase 8,
+      # internal/smf/policy). Optional — omit (or leave qci: 0) for an
+      # APN that never creates one. QCI 1 = Conversational Voice (GBR),
+      # matched by protocol/port only (this project's documented
+      # single-packet-filter TFT scope cut, internal/gtpv2/tft) — every
+      # session on this APN gets this dedicated bearer created
+      # immediately after its default bearer, driven purely by this
+      # static config, never by Gx/a PCRF.
+      dedicated_bearer:
+        qci: 1
+        priority_level: 2
+        gbr_kbps_ul: 64
+        gbr_kbps_dl: 64
+        mbr_kbps_ul: 64
+        mbr_kbps_dl: 64
+        filter_protocol: 17 # UDP
+        filter_remote_port: 5060 # SIP
+        filter_direction: "bidirectional"
+    # PFCP usage-reporting (URR) config (Stage C Phase 10). When enabled,
+    # the UPF tracks cumulative volume against this quota and reports back
+    # via a PFCP Session Report when it's reached. initial_volume_quota_bytes
+    # is this APN's local fallback quota — used as-is when gy.enabled above
+    # is false, or when Gy's CCR-I fails and gy.fallback is "static"; when
+    # Gy succeeds, its CCA-I's Granted-Service-Unit is what actually gets
+    # provisioned instead (Stage C Phase 10b).
+    charging:
+      enabled: false
+      initial_volume_quota_bytes: 1073741824 # 1 GiB
+      # RADIUS accounting (Stage C Phase 10c, RFC 2866) for this APN,
+      # independent of `enabled` above (which gates PFCP URR/Gy quota
+      # tracking) — an operator can run RADIUS-only session accounting
+      # with no Gy/URR involved, or alongside it. Requires radius.enabled
+      # (below) to also be true.
+      radius_enabled: false
+    # S6b authorization (Stage D Phase 11 addendum, TS 29.273 §9.2.2.2.1)
+    # for S2b (ePDG/VoWiFi) sessions on this APN only — meaningless for
+    # S5/S8-C sessions. Requires s6b.enabled (below) to also be true.
+    # Only appropriate to set on APNs actually reachable via S2b.
+    s6b_imsauth: false
 
 # PFCP client toward the UPF (Stage A Phase 3, internal/smf/pfcpclient /
 # internal/smf/dataplane.PFCPProvisioner). See CLAUDE.md rule C21.
@@ -65,6 +141,117 @@ qos:
     gtpc:
       enabled: false
       dscp: 0
+
+# Shared Diameter transport/peer configuration (Stage C Phase 9c,
+# internal/diameter/peer; unified across every Diameter application by the
+# fix-up documented in docs/compliance/phase10d-unified-diameter-manager.md)
+# — one peer list, one CER/CEA handshake per peer, shared by both Gx and Gy
+# below. A peer only needs to advertise the Application-Id an application
+# cares about in its own CER to be selected for that application's
+# requests (internal/diameter/peer.Manager.SelectPeer already filters on
+# this), so one shared peer list is correct whether an operator's PCRF and
+# OCS are the same physical node (e.g. this deployment's converged
+# HSS/PCRF) or genuinely separate ones — list every peer this SMF talks
+# Diameter to here, regardless of which application(s) each one serves.
+diameter:
+  origin_host: "smf.vectorcore.example"
+  origin_realm: "vectorcore.example"
+  # bind_addr MUST stay empty for this deployment. Setting it is a
+  # load-time config error (internal/config/smf.Config.validate()) — see
+  # internal/smf/gx's and internal/smf/gy's package doc comments for why:
+  # it is the switch that would let the shared peer.Manager accept inbound
+  # Diameter connections, which this SMF (a Gx/Gy client only, never a
+  # PCRF/OCS/server) must never do.
+  bind_addr: ""
+  bind_transport: "tcp"
+  # 0 uses internal/diameter/peer's own default (5s).
+  retry_delay_seconds: 5
+  # 0 uses internal/diameter/peer's own default (5s) DWR/DWA watchdog
+  # interval — moved here from the old, per-application
+  # gx.watchdog_interval_seconds: the watchdog is a property of one
+  # Diameter connection, shared by every application on it, not of one
+  # application.
+  watchdog_interval_seconds: 30
+  qos:
+    dscp: null
+  # One entry per configured Diameter peer (e.g. this deployment's
+  # converged HSS/PCRF node, and/or a separate OCS if the operator runs
+  # one). Multiple entries enable priority-based failover
+  # (internal/diameter/peer.Manager.SelectPeer).
+  peers: []
+  # - name: "pcrf-1"
+  #   address: "pcrf.vectorcore.example:3868"
+  #   transport: "tcp"   # "tcp" (default) or "sctp"
+  #   priority: 10       # lower wins; omit to fall back to list order
+
+# Gx Diameter application (Stage C Phase 9, internal/smf/gx) toward a
+# PCRF — for this deployment, a node converging PCRF into the operator's
+# HSS, reached via diameter.peers above. TS 29.212 Rel-15 §5.1: "the PCEF
+# acts as the Diameter client" — this SMF never acts as the Gx
+# server/PCRF (see internal/smf/gx's package doc comment). enabled: false
+# (the default) means Stage B's static internal/smf/policy rules are the
+# only policy source, exactly as before this phase.
+gx:
+  enabled: false
+  destination_realm: "vectorcore.example"
+  request_timeout_seconds: 5
+  # "reject": an unreachable/failed PCRF fails Create Session with
+  # Cause=System Failure, matching how an unreachable PFCP peer is
+  # already treated. "static": fall back to this APN's Stage B static
+  # apns[].pcc rules instead.
+  fallback: "reject"
+
+# Gy Diameter Online Charging application (Stage C Phase 10b,
+# internal/smf/gy) toward an OCS, reached via the same shared
+# diameter.peers above (unified by the fix-up documented in
+# docs/compliance/phase10d-unified-diameter-manager.md — previously a
+# separate diameter_gy.peers list; see that doc for why one shared list is
+# correct even though nothing establishes the OCS and PCRF are the same
+# physical node). Based on RFC 4006's Diameter Credit-Control Application
+# (TS 32.299's own reuse) — this SMF is the Diameter Credit-Control
+# Client, never the OCS (see internal/smf/gy's package doc comment).
+# enabled: false (the default) means each APN's
+# charging.initial_volume_quota_bytes is the only quota source, exactly
+# as before this phase (Stage C Phase 10).
+gy:
+  enabled: false
+  destination_realm: "vectorcore.example"
+  request_timeout_seconds: 5
+  # "reject": an unreachable/failed OCS fails Create Session with
+  # Cause=System Failure. "static": fall back to this APN's
+  # charging.initial_volume_quota_bytes instead.
+  fallback: "reject"
+
+# S6b Diameter AAA client (Stage D Phase 11, internal/smf/s6b, TS 29.273
+# §9.2.2.2) toward a 3GPP AAA Server, reached via the same shared
+# diameter.peers above (never an independent Diameter stack — see
+# internal/smf/s6b's package doc comment). Only used to authorize S2b
+# (WLAN/VoWiFi) Create Session requests — gtpc.s2b must also be enabled
+# for this to have any effect. enabled: false (the default) means S2b
+# Create Session proceeds without S6b authorization, which is only
+# appropriate for lab/test deployments.
+s6b:
+  enabled: false
+  destination_realm: "vectorcore.example"
+  request_timeout_seconds: 5
+
+# RADIUS accounting client (Stage C Phase 10c, internal/smf/radius, RFC
+# 2866) toward one accounting server. This SMF is always the RADIUS
+# client/NAS role (RFC 2866 §1), never an accounting server — see
+# internal/smf/radius's package doc comment, including why Acct-Input-
+# Octets/Acct-Output-Octets are not sent, and why usage-adjacent
+# attributes only appear on Accounting-Stop, not Interim-Update. enabled:
+# false (the default) turns RADIUS accounting off entirely, regardless of
+# any APN's charging.radius_enabled.
+radius:
+  enabled: false
+  # host:port. RFC 2866's Implementation Note: "The officially assigned
+  # port number for RADIUS Accounting is 1813."
+  server_addr: "radius.example:1813"
+  # Shared secret used to compute the Request/Response Authenticator
+  # (RFC 2866 §3) — never sent on the wire itself.
+  secret: "changeme"
+  timeout_seconds: 5
 
 logging:
   level: "info"
