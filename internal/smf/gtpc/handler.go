@@ -219,6 +219,13 @@ type APN struct {
 	ChargingEnabled         bool
 	InitialVolumeQuotaBytes uint64
 	ChargingRadiusEnabled   bool
+
+	// Pool6/DNSv6/PCSCFv6 (Stage E Phase 13) are this APN's IPv6
+	// equivalents — see internal/config/smf.APNConfig's doc comments.
+	// Pool6 == nil means this APN accepts PDN Type IPv4 only.
+	Pool6   *ippool.Pool6
+	DNSv6   []netip.Addr
+	PCSCFv6 []netip.Addr
 }
 
 // Handler is the SMF's single, shared GTPv2-C server — see this package's
@@ -497,6 +504,18 @@ func (h *Handler) buildResponsePCO(apn *APN, reqPCO *ie.IE) *ie.IE {
 			resp.Entries = append(resp.Entries, pco.NewPCSCFIPv4(a4))
 		}
 	}
+	if reqContainer.Has(pco.IDDNSServerIPv6Request) {
+		for _, d := range apn.DNSv6 {
+			a16 := d.As16()
+			resp.Entries = append(resp.Entries, pco.NewDNSServerIPv6(a16))
+		}
+	}
+	if reqContainer.Has(pco.IDPCSCFIPv6Request) {
+		for _, p := range apn.PCSCFv6 {
+			a16 := p.As16()
+			resp.Entries = append(resp.Entries, pco.NewPCSCFIPv6(a16))
+		}
+	}
 
 	if len(resp.Entries) == 0 {
 		return nil
@@ -592,11 +611,21 @@ func (h *Handler) handleCreateSession(conn *transport.Conn, addr *net.UDPAddr, h
 		return
 	}
 	// Per TS 23.401 §5.3.1.1's operator-policy-driven PDN type restriction
-	// mechanism: this project's policy is "IPv4 only" for every access
-	// type, per Table 8.34-1/8.14-1's full value set (IPv6=2, IPv4v6=3,
-	// Non-IP=4).
-	if pdnType != ie.PDNTypeIPv4 {
-		h.log.Info(logPrefix+": Create Session Request rejected — non-IPv4 PDN type", "from", addr, "imsi", imsi, "pdn_type", pdnType)
+	// mechanism: IPv4 is always accepted; IPv6/IPv4v6 (Stage E Phase 13)
+	// are accepted only when this APN has an IPv6Pool configured (Table
+	// 8.34-1/8.14-1's full value set is IPv4=1/IPv6=2/IPv4v6=3/Non-IP=4 —
+	// Non-IP stays rejected regardless, this project has no PDN
+	// connectivity model for it).
+	switch pdnType {
+	case ie.PDNTypeIPv4:
+	case ie.PDNTypeIPv6, ie.PDNTypeIPv4v6:
+		if apn.Pool6 == nil {
+			h.log.Info(logPrefix+": Create Session Request rejected — IPv6 PDN type but APN has no ipv6_pool", "from", addr, "imsi", imsi, "apn", apnName, "pdn_type", pdnType)
+			h.respondCreateSessionReject(conn, addr, req, ie.CausePreferredPDNTypeNotSupported)
+			return
+		}
+	default:
+		h.log.Info(logPrefix+": Create Session Request rejected — unsupported PDN type", "from", addr, "imsi", imsi, "pdn_type", pdnType)
 		h.respondCreateSessionReject(conn, addr, req, ie.CausePreferredPDNTypeNotSupported)
 		return
 	}
@@ -624,37 +653,67 @@ func (h *Handler) handleCreateSession(conn *transport.Conn, addr *net.UDPAddr, h
 		s6bSessionID = aaRes.SessionID
 	}
 
-	ueIP, err := apn.Pool.Allocate()
-	if err != nil {
-		h.log.Warn(logPrefix+": Create Session Request rejected — IPv4 pool exhausted", "from", addr, "imsi", imsi, "apn", apnName, "error", err)
-		h.respondCreateSessionReject(conn, addr, req, ie.CauseAllDynamicAddressesOccupied)
-		return
+	var ueIP netip.Addr
+	var ueIPv6Prefix netip.Prefix
+	if pdnType == ie.PDNTypeIPv4 || pdnType == ie.PDNTypeIPv4v6 {
+		var err error
+		ueIP, err = apn.Pool.Allocate()
+		if err != nil {
+			h.log.Warn(logPrefix+": Create Session Request rejected — IPv4 pool exhausted", "from", addr, "imsi", imsi, "apn", apnName, "error", err)
+			h.respondCreateSessionReject(conn, addr, req, ie.CauseAllDynamicAddressesOccupied)
+			return
+		}
+	}
+	if pdnType == ie.PDNTypeIPv6 || pdnType == ie.PDNTypeIPv4v6 {
+		var err error
+		ueIPv6Prefix, err = apn.Pool6.Allocate()
+		if err != nil {
+			h.log.Warn(logPrefix+": Create Session Request rejected — IPv6 pool exhausted", "from", addr, "imsi", imsi, "apn", apnName, "error", err)
+			if ueIP.IsValid() {
+				apn.Pool.Release(ueIP)
+			}
+			h.respondCreateSessionReject(conn, addr, req, ie.CauseAllDynamicAddressesOccupied)
+			return
+		}
+	}
+	ueIPv6 := ueIPv6Prefix.Addr() // zero Addr if ueIPv6Prefix invalid — netip.Prefix{}.Addr() is the zero Addr
+	// release rolls back whichever of the IPv4/IPv6 allocations above
+	// actually happened — every subsequent error path in this function
+	// calls this instead of releasing only apn.Pool directly (Stage E
+	// Phase 13: a v4-only rollback would leak an allocated IPv6 prefix).
+	release := func() {
+		if ueIP.IsValid() {
+			apn.Pool.Release(ueIP)
+		}
+		if ueIPv6Prefix.IsValid() {
+			apn.Pool6.Release(ueIPv6Prefix)
+		}
 	}
 	localTEID, err := h.ctrlTEIDs.Alloc()
 	if err != nil {
 		h.log.Error(logPrefix+": control TEID allocation failed", "from", addr, "imsi", imsi, "error", err)
-		apn.Pool.Release(ueIP)
+		release()
 		h.respondCreateSessionReject(conn, addr, req, ie.CauseSystemFailure)
 		return
 	}
 
 	if len(req.BearerContexts) == 0 {
 		h.ctrlTEIDs.Free(localTEID)
-		apn.Pool.Release(ueIP)
+		release()
 		h.respondCreateSessionReject(conn, addr, req, ie.CauseMandatoryIEMissing)
 		return
 	}
 	children, cerr := req.BearerContexts[0].ChildIEs()
 	if cerr != nil {
 		h.ctrlTEIDs.Free(localTEID)
-		apn.Pool.Release(ueIP)
+		release()
 		h.respondCreateSessionReject(conn, addr, req, ie.CauseMandatoryIEIncorrect)
 		return
 	}
 	ebiIE := ie.FindFirst(children, ie.TypeEBI)
 	if ebiIE == nil {
 		h.ctrlTEIDs.Free(localTEID)
-		apn.Pool.Release(ueIP)
+		release()
 		h.respondCreateSessionReject(conn, addr, req, ie.CauseMandatoryIEMissing)
 		return
 	}
@@ -667,7 +726,7 @@ func (h *Handler) handleCreateSession(conn *transport.Conn, addr *net.UDPAddr, h
 	qosIE := ie.FindFirst(children, ie.TypeBearerQoS)
 	if qosIE == nil {
 		h.ctrlTEIDs.Free(localTEID)
-		apn.Pool.Release(ueIP)
+		release()
 		h.respondCreateSessionReject(conn, addr, req, ie.CauseMandatoryIEMissing)
 		return
 	}
@@ -675,7 +734,7 @@ func (h *Handler) handleCreateSession(conn *transport.Conn, addr *net.UDPAddr, h
 	if err != nil {
 		h.log.Warn(logPrefix+": Create Session Request has malformed Bearer QoS", "from", addr, "imsi", imsi, "error", err)
 		h.ctrlTEIDs.Free(localTEID)
-		apn.Pool.Release(ueIP)
+		release()
 		h.respondCreateSessionReject(conn, addr, req, ie.CauseMandatoryIEIncorrect)
 		return
 	}
@@ -698,12 +757,20 @@ func (h *Handler) handleCreateSession(conn *transport.Conn, addr *net.UDPAddr, h
 	if err != nil {
 		h.log.Error(logPrefix+": charging ID allocation failed", "from", addr, "imsi", imsi, "error", err)
 		h.ctrlTEIDs.Free(localTEID)
-		apn.Pool.Release(ueIP)
+		release()
 		h.respondCreateSessionReject(conn, addr, req, ie.CauseSystemFailure)
 		return
 	}
+	// Stage F Phase 14: extracted here (rather than only at sess.MSISDN
+	// construction below) so attach.Establish can resolve this APN's
+	// header-enrichment value (internal/smf/policy.SourceAttributeMSISDN)
+	// before provisioning the uplink FAR that carries it.
+	var msisdn string
+	if req.MSISDN != nil {
+		msisdn, _ = req.MSISDN.MSISDNValue()
+	}
 	result, estErr := attach.Establish(context.Background(), attach.Params{
-		IMSI: imsi, APNName: apnName, UEIP: ueIP, EBI: ebi,
+		IMSI: imsi, APNName: apnName, UEIP: ueIP, UEIPv6: ueIPv6, EBI: ebi, MSISDN: msisdn,
 		PeerQoS:                 attach.PeerQoS{PCI: qos.PCI, PVI: qos.PVI, PL: qos.PL, QCI: qos.QCI, MBRUL: qos.MBRUL, MBRDL: qos.MBRDL, GBRUL: qos.GBRUL, GBRDL: qos.GBRDL},
 		Policy:                  apn.PCC,
 		NetworkInstance:         apn.NetworkInstance,
@@ -720,7 +787,7 @@ func (h *Handler) handleCreateSession(conn *transport.Conn, addr *net.UDPAddr, h
 			cause = f.Cause
 		}
 		h.log.Warn(logPrefix+": session establishment failed", "from", addr, "imsi", imsi, "error", estErr)
-		apn.Pool.Release(ueIP)
+		release()
 		h.ctrlTEIDs.Free(localTEID)
 		h.respondCreateSessionReject(conn, addr, req, cause)
 		return
@@ -730,8 +797,9 @@ func (h *Handler) handleCreateSession(conn *transport.Conn, addr *net.UDPAddr, h
 	sess := &session.Session{
 		IMSI: imsi, AccessType: cfg.Type,
 		APN:             apnName,
-		PDNType:         ie.PDNTypeIPv4,
+		PDNType:         pdnType,
 		UEIP:            ueIP,
+		UEIPv6:          ueIPv6,
 		DefaultEBI:      ebi,
 		BearerQoS:       session.BearerQoS{PCI: qos.PCI, PVI: qos.PVI, PL: qos.PL, QCI: qos.QCI, MBRUL: qos.MBRUL, MBRDL: qos.MBRDL, GBRUL: qos.GBRUL, GBRDL: qos.GBRDL},
 		SGWControlFTEID: session.FTEID{TEID: peerF.TEID, IPv4: peerF.IPv4},
@@ -743,9 +811,7 @@ func (h *Handler) handleCreateSession(conn *transport.Conn, addr *net.UDPAddr, h
 		S6bSessionID:    s6bSessionID,
 		EstablishedAt:   time.Now(),
 	}
-	if req.MSISDN != nil {
-		sess.MSISDN, _ = req.MSISDN.MSISDNValue()
-	}
+	sess.MSISDN = msisdn
 	if req.MEI != nil {
 		sess.MEI, _ = req.MEI.MEIValue()
 	}
@@ -760,7 +826,7 @@ func (h *Handler) handleCreateSession(conn *transport.Conn, addr *net.UDPAddr, h
 		h.log.Error(logPrefix+": session Put failed unexpectedly", "imsi", imsi, "error", err)
 		attach.TerminateOnPutFailure(context.Background(), attach.Params{IMSI: imsi, EBI: ebi, Provisioner: h.dataplane, GxClient: gxClient, GyClient: gyClient}, result)
 		h.ctrlTEIDs.Free(localTEID)
-		apn.Pool.Release(ueIP)
+		release()
 		h.respondCreateSessionReject(conn, addr, req, ie.CauseSystemFailure)
 		return
 	}
@@ -776,9 +842,18 @@ func (h *Handler) handleCreateSession(conn *transport.Conn, addr *net.UDPAddr, h
 	if cfg.SupportsChargingIDInResponse {
 		bcEntries = append(bcEntries, ie.NewChargingID(chargingID))
 	}
+	var paa *ie.IE
+	switch pdnType {
+	case ie.PDNTypeIPv6:
+		paa = ie.NewPAAIPv6(ueIPv6Prefix)
+	case ie.PDNTypeIPv4v6:
+		paa = ie.NewPAAIPv4v6(ueIPv6Prefix, ueIP)
+	default:
+		paa = ie.NewPAA(ie.PDNTypeIPv4, ueIP)
+	}
 	respParams := message.CreateSessionResponseParams{
 		PGWFTEID:      ie.NewFTEID(1, cfg.LocalControlIFType, localTEID, h.controlIP),
-		PAA:           ie.NewPAA(ie.PDNTypeIPv4, ueIP),
+		PAA:           paa,
 		BearerContext: ie.NewBearerContext(0, bcEntries...),
 		Recovery:      h.recovery(),
 	}

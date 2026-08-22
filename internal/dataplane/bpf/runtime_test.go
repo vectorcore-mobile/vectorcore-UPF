@@ -84,7 +84,7 @@ func TestBPFUplinkDecapsulation(t *testing.T) {
 	if err := dp.InitStats(counterID); err != nil {
 		t.Fatalf("InitStats: %v", err)
 	}
-	if err := dp.InstallULRule(teid, ueIP, ActionForward, counterID, QER{GateOpen: true}); err != nil {
+	if err := dp.InstallULRule(teid, ueIP, netip.Addr{}, ActionForward, counterID, QER{GateOpen: true}); err != nil {
 		t.Fatalf("InstallULRule: %v", err)
 	}
 
@@ -287,7 +287,7 @@ func TestBPFAntiSpoofingDropsMismatchedSourceIP(t *testing.T) {
 	if err := dp.InitStats(counterID); err != nil {
 		t.Fatalf("InitStats: %v", err)
 	}
-	if err := dp.InstallULRule(teid, boundUEIP, ActionForward, counterID, QER{GateOpen: true}); err != nil {
+	if err := dp.InstallULRule(teid, boundUEIP, netip.Addr{}, ActionForward, counterID, QER{GateOpen: true}); err != nil {
 		t.Fatalf("InstallULRule: %v", err)
 	}
 
@@ -311,6 +311,161 @@ func TestBPFAntiSpoofingDropsMismatchedSourceIP(t *testing.T) {
 	}
 }
 
+// TestBPFUplinkDecapsulationIPv6 (Stage E Phase 13b) is
+// TestBPFUplinkDecapsulation's IPv6 analogue: a dual-stack-shaped anti-
+// spoof value (has_ip6 only) and an IPv6 inner T-PDU inside an IPv4 GTP-U
+// outer tunnel — see the file header comment's inner-only-IPv6 scope
+// note. Same known sandbox limitation as every dataplane phase since
+// Phase 4 (no CAP_BPF here — see docs/compliance/phase4-xdp-ebpf-dataplane.md):
+// written and compile-checked, not executed in this environment.
+func TestBPFUplinkDecapsulationIPv6(t *testing.T) {
+	h := newHarness(t)
+	dp, err := New(h.s5u.name, []string{h.sgi.name}, 1024)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { dp.Close() })
+
+	const teid = 0x1600
+	const counterID = 6
+	ueIP6 := netip.MustParseAddr("2001:db8:45::2")
+	if err := dp.InitStats(counterID); err != nil {
+		t.Fatalf("InitStats: %v", err)
+	}
+	if err := dp.InstallULRule(teid, netip.Addr{}, ueIP6, ActionForward, counterID, QER{GateOpen: true}); err != nil {
+		t.Fatalf("InstallULRule: %v", err)
+	}
+
+	sgiPeer6 := net.ParseIP("2001:db8:45::99")
+	inner := stripEth(buildIPv6Frame(nil, nil, ueIP6.AsSlice(), sgiPeer6, []byte("uplink-payload-v6")))
+	frame := buildGPDUFrame(h.s5uPeer.mac, h.s5u.mac, h.s5uPeer.ip, h.s5u.ip, teid, inner)
+
+	captureFd := openRawSocket(t, h.sgiPeer.ifindex, unix.ETH_P_ALL, testTimeout)
+	injectFd := openRawSocket(t, h.s5uPeer.ifindex, unix.ETH_P_ALL, 0)
+	if err := unix.Send(injectFd, frame, 0); err != nil {
+		t.Fatalf("inject: %v", err)
+	}
+
+	got, ok := captureIPv6(captureFd)
+	if !ok {
+		t.Fatalf("capture on %s: no decapsulated IPv6 packet arrived within %s", h.sgiPeer.name, testTimeout)
+	}
+	if !got.srcIP.Equal(ueIP6.AsSlice()) {
+		t.Errorf("inner src IP: got %s, want %s", got.srcIP, ueIP6)
+	}
+	if !got.dstIP.Equal(sgiPeer6) {
+		t.Errorf("inner dst IP: got %s, want %s", got.dstIP, sgiPeer6)
+	}
+	if string(got.payload) != "uplink-payload-v6" {
+		t.Errorf("payload: got %q, want %q", got.payload, "uplink-payload-v6")
+	}
+}
+
+// TestBPFUplinkIPv6RejectedWithoutHasIP6 (Stage E Phase 13b) proves a
+// pure-IPv4 uplink rule (has_ip6=0) drops IPv6 inner traffic rather than
+// forwarding it unchecked — the has_ip4/has_ip6 gate ebpf/xdp_upf_gtpu.c's
+// handle_uplink applies before the anti-spoof address comparison itself.
+func TestBPFUplinkIPv6RejectedWithoutHasIP6(t *testing.T) {
+	h := newHarness(t)
+	dp, err := New(h.s5u.name, []string{h.sgi.name}, 1024)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { dp.Close() })
+
+	const teid = 0x1601
+	const counterID = 7
+	if err := dp.InitStats(counterID); err != nil {
+		t.Fatalf("InitStats: %v", err)
+	}
+	// IPv4-only rule: no IPv6 address bound (has_ip6 must end up 0).
+	if err := dp.InstallULRule(teid, netip.MustParseAddr("10.90.0.20"), netip.Addr{}, ActionForward, counterID, QER{GateOpen: true}); err != nil {
+		t.Fatalf("InstallULRule: %v", err)
+	}
+
+	inner := stripEth(buildIPv6Frame(nil, nil, net.ParseIP("2001:db8:45::2"), net.ParseIP("2001:db8:45::99"), []byte("x")))
+	frame := buildGPDUFrame(h.s5uPeer.mac, h.s5u.mac, h.s5uPeer.ip, h.s5u.ip, teid, inner)
+
+	captureFd := openRawSocket(t, h.sgiPeer.ifindex, unix.ETH_P_ALL, testTimeout)
+	injectFd := openRawSocket(t, h.s5uPeer.ifindex, unix.ETH_P_ALL, 0)
+	if err := unix.Send(injectFd, frame, 0); err != nil {
+		t.Fatalf("inject: %v", err)
+	}
+	if _, ok := captureIPv6(captureFd); ok {
+		t.Fatalf("IPv6 packet on an IPv4-only bearer (has_ip6=0) was forwarded — should be dropped")
+	}
+}
+
+// TestBPFDownlinkEncapsulationIPv6 (Stage E Phase 13b) is
+// TestBPFDownlinkEncapsulation's IPv6 analogue: an IPv6 frame arriving
+// from SGi, encapsulated in GTP-U toward the SGW-U over an IPv4 outer
+// tunnel (see the file header comment's scope note) — reuses captureGPDU
+// unchanged, since the outer G-PDU wrapper is IPv4 regardless of the
+// inner family and parseGPDUFrame returns innerTPDU as opaque bytes.
+func TestBPFDownlinkEncapsulationIPv6(t *testing.T) {
+	h := newHarness(t)
+	dp, err := New(h.s5u.name, []string{h.sgi.name}, 1024)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { dp.Close() })
+
+	const sgwTEID = 0x2600
+	const counterID = 8
+	ueIP6 := netip.MustParseAddr("2001:db8:45::3")
+	if err := dp.InitStats(counterID); err != nil {
+		t.Fatalf("InitStats: %v", err)
+	}
+	if err := dp.InstallDL6Rule(ueIP6, DLFilter{}, sgwTEID, mustAddr(h.s5uPeer.ip), mustAddr(h.s5u.ip), ActionForward, counterID, QER{GateOpen: true}, false, 0); err != nil {
+		t.Fatalf("InstallDL6Rule: %v", err)
+	}
+
+	frame := buildIPv6Frame(h.sgiPeer.mac, h.sgi.mac, h.sgiPeer.ip, ueIP6.AsSlice(), []byte("downlink-payload-v6"))
+
+	captureFd := openRawSocket(t, h.s5uPeer.ifindex, unix.ETH_P_ALL, testTimeout)
+	injectFd := openRawSocket(t, h.sgiPeer.ifindex, unix.ETH_P_ALL, 0)
+	if err := unix.Send(injectFd, frame, 0); err != nil {
+		t.Fatalf("inject: %v", err)
+	}
+
+	got, ok := captureGPDU(captureFd)
+	if !ok {
+		t.Fatalf("capture on %s: no G-PDU arrived within %s", h.s5uPeer.name, testTimeout)
+	}
+	if !got.srcIP.Equal(h.s5u.ip) {
+		t.Errorf("outer src IP: got %s, want %s (outer transport stays IPv4)", got.srcIP, h.s5u.ip)
+	}
+	if !got.dstIP.Equal(h.s5uPeer.ip) {
+		t.Errorf("outer dst IP: got %s, want %s", got.dstIP, h.s5uPeer.ip)
+	}
+	if got.teid != sgwTEID {
+		t.Errorf("TEID: got %#x, want %#x", got.teid, sgwTEID)
+	}
+	// innerTPDU is the raw IPv6 packet bytes; confirm the version nibble
+	// and the payload landed intact through the encap.
+	if len(got.innerTPDU) < 1 || got.innerTPDU[0]>>4 != 6 {
+		t.Fatalf("inner T-PDU is not IPv6-shaped: %x", got.innerTPDU)
+	}
+	if !bytesContain(got.innerTPDU, []byte("downlink-payload-v6")) {
+		t.Errorf("inner T-PDU payload: got %x, want to contain %q", got.innerTPDU, "downlink-payload-v6")
+	}
+
+	packets, bytes, ok := dp.ReadStats(counterID)
+	if !ok {
+		t.Fatalf("ReadStats(%d): no entry found", counterID)
+	}
+	if packets != 1 {
+		t.Errorf("packets: got %d, want 1", packets)
+	}
+	if bytes == 0 {
+		t.Errorf("bytes: got 0, want > 0")
+	}
+}
+
+func bytesContain(haystack, needle []byte) bool {
+	return len(haystack) >= len(needle) && string(haystack[len(haystack)-len(needle):]) == string(needle)
+}
+
 func TestBPFMalformedPacketsAreSafe(t *testing.T) {
 	h := newHarness(t)
 	dp, err := New(h.s5u.name, []string{h.sgi.name}, 1024)
@@ -324,7 +479,7 @@ func TestBPFMalformedPacketsAreSafe(t *testing.T) {
 	if err := dp.InitStats(5); err != nil {
 		t.Fatalf("InitStats: %v", err)
 	}
-	if err := dp.InstallULRule(teid, ueIP, ActionForward, 5, QER{GateOpen: true}); err != nil {
+	if err := dp.InstallULRule(teid, ueIP, netip.Addr{}, ActionForward, 5, QER{GateOpen: true}); err != nil {
 		t.Fatalf("InstallULRule: %v", err)
 	}
 

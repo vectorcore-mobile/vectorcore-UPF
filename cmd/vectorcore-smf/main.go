@@ -156,6 +156,24 @@ func main() {
 			// a valid IPv4 address.
 			pcscf = append(pcscf, netip.MustParseAddr(p))
 		}
+		// Stage E Phase 13: this APN's IPv6 prefix pool + PCO content,
+		// nil/empty unless ipv6_pool is configured.
+		var pool6 *ippool.Pool6
+		if a.IPv6Pool != "" {
+			pool6, err = ippool.New6(a.IPv6Pool)
+			if err != nil {
+				logger.Error("SMF: failed to create APN IPv6 pool", "apn", a.Name, "cidr", a.IPv6Pool, "error", err)
+				os.Exit(1)
+			}
+		}
+		dnsV6 := make([]netip.Addr, 0, len(a.DNSv6))
+		for _, d := range a.DNSv6 {
+			dnsV6 = append(dnsV6, netip.MustParseAddr(d))
+		}
+		pcscfV6 := make([]netip.Addr, 0, len(a.PCSCFv6))
+		for _, p := range a.PCSCFv6 {
+			pcscfV6 = append(pcscfV6, netip.MustParseAddr(p))
+		}
 		// Stage B Phase 7: this APN's static local PCEF policy
 		// (internal/smf/policy) — an operator config lookup, not a PCRF.
 		dscpByQCI := make(map[uint8]uint8, len(a.PCC.DSCPByQCI))
@@ -165,6 +183,16 @@ func main() {
 		rule := policy.Rule{
 			AMBR:      policy.AMBR{UL: a.PCC.AMBRKbpsUL, DL: a.PCC.AMBRKbpsDL},
 			DSCPByQCI: dscpByQCI,
+		}
+		// Stage F Phase 14: this APN's static header-enrichment rule, if
+		// configured. Source attribute is validated to be exactly "msisdn"
+		// in internal/config/smf.validate() — the only implemented value.
+		if a.HeaderEnrichment.Enabled {
+			rule.HeaderEnrichment = policy.HeaderEnrichmentRule{
+				Enabled:         true,
+				HeaderName:      a.HeaderEnrichment.HeaderName,
+				SourceAttribute: policy.SourceAttributeMSISDN,
+			}
 		}
 		// Stage B Phase 8: this APN's static dedicated-bearer trigger, if
 		// configured (QCI==0 sentinel means none — see
@@ -194,6 +222,7 @@ func main() {
 			ChargingEnabled:         a.Charging.Enabled,
 			InitialVolumeQuotaBytes: a.Charging.InitialVolumeQuotaBytes,
 			ChargingRadiusEnabled:   a.Charging.RadiusEnabled,
+			Pool6:                   pool6, DNSv6: dnsV6, PCSCFv6: pcscfV6,
 		}
 	}
 

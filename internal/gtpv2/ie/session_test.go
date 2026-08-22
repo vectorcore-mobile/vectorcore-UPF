@@ -129,6 +129,47 @@ func TestPAAWire_IPv4(t *testing.T) {
 	}
 }
 
+// TestPAAWire_IPv6 derives the golden vector from TS 29.274 Rel-15 §8.14
+// Table 8.14-1: octet5=PDNType(IPv6=2), octet6=Prefix Length (fixed /64
+// per the table's own NOTE), octets7-22=IPv6 Prefix+IID (16 bytes).
+func TestPAAWire_IPv6(t *testing.T) {
+	prefix := netip.MustParsePrefix("2001:db8:45::/64")
+	p := ie.NewPAAIPv6(prefix)
+	got := p.Marshal()
+	want := []byte{ie.TypePAA, 0x00, 18, 0x00, ie.PDNTypeIPv6, 64}
+	addr16 := prefix.Addr().As16()
+	want = append(want, addr16[:]...)
+	if string(got) != string(want) {
+		t.Fatalf("PAA IPv6 wire = % X, want % X", got, want)
+	}
+	decoded, err := (&ie.IE{Type: ie.TypePAA, Value: got[4:]}).PAAValue()
+	if err != nil || decoded.PDNType != ie.PDNTypeIPv6 || decoded.IPv6PrefixBits != 64 || decoded.IPv6 != prefix.Addr() {
+		t.Fatalf("PAAValue = %+v err=%v", decoded, err)
+	}
+}
+
+// TestPAAWire_IPv4v6 derives the golden vector from TS 29.274 Rel-15
+// §8.14 Table 8.14-1's IPv4v6 case: octet5=PDNType(3), octet6=Prefix
+// Length, octets7-22=IPv6, octets23-26=IPv4 — IPv6 before IPv4 (the
+// reverse of PFCP's UE IP Address IE field order).
+func TestPAAWire_IPv4v6(t *testing.T) {
+	prefix := netip.MustParsePrefix("2001:db8:45::/64")
+	v4 := netip.MustParseAddr("10.45.0.7")
+	p := ie.NewPAAIPv4v6(prefix, v4)
+	got := p.Marshal()
+	want := []byte{ie.TypePAA, 0x00, 22, 0x00, ie.PDNTypeIPv4v6, 64}
+	addr16 := prefix.Addr().As16()
+	want = append(want, addr16[:]...)
+	want = append(want, 10, 45, 0, 7)
+	if string(got) != string(want) {
+		t.Fatalf("PAA IPv4v6 wire = % X, want % X", got, want)
+	}
+	decoded, err := (&ie.IE{Type: ie.TypePAA, Value: got[4:]}).PAAValue()
+	if err != nil || decoded.PDNType != ie.PDNTypeIPv4v6 || decoded.IPv6 != prefix.Addr() || decoded.IPv4 != v4 {
+		t.Fatalf("PAAValue = %+v err=%v", decoded, err)
+	}
+}
+
 func TestPDNTypeWire(t *testing.T) {
 	p := ie.NewPDNType(ie.PDNTypeIPv4)
 	got := p.Marshal()

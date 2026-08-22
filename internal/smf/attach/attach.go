@@ -60,9 +60,23 @@ type PeerQoS struct {
 // behaves when Gx/Gy are unconfigured.
 type Params struct {
 	IMSI, APNName string
-	UEIP          netip.Addr
-	EBI           uint8
-	PeerQoS       PeerQoS
+	// MSISDN (Stage F Phase 14) is this session's MSISDN, if the SGW/ePDG/
+	// TWAN's Create Session Request carried one — the only source
+	// attribute internal/smf/policy.HeaderEnrichmentRule currently
+	// supports. Empty is valid (no MSISDN in the request, or this access
+	// front-end doesn't carry one) — Establish silently skips header
+	// enrichment in that case rather than sending an empty header value
+	// (see Establish's own doc comment on this).
+	MSISDN string
+	UEIP   netip.Addr
+	// UEIPv6 (Stage E Phase 13) is this session's allocated /64 prefix
+	// address (netip.Prefix.Addr() — the all-zero-IID form; see
+	// internal/pfcp/ie.NewUEIPAddressDestV6's doc comment for why only
+	// the prefix part is ever meaningful for PDI matching), valid when
+	// the PDN Type is IPv6 or IPv4v6.
+	UEIPv6  netip.Addr
+	EBI     uint8
+	PeerQoS PeerQoS
 
 	Policy                  policy.Rule
 	NetworkInstance         string
@@ -120,6 +134,28 @@ func Establish(ctx context.Context, p Params) (*Result, error) {
 		sessQoS.HasDSCP, sessQoS.DSCP = true, dscp
 	}
 
+	// Stage F Phase 14: resolve this session's header-enrichment content,
+	// if this APN has it configured. Silently skipped (Enabled stays
+	// false) when the configured source attribute has no value for this
+	// session (e.g. MSISDN wasn't in the Create Session Request) — sending
+	// an empty header value would be worse than omitting the IE entirely,
+	// and TS 29.244 places no requirement on this SMF to always enrich
+	// every session on an enrichment-enabled APN.
+	var sessHE dataplane.SessionHeaderEnrichment
+	if p.Policy.HeaderEnrichment.Enabled {
+		var value string
+		switch p.Policy.HeaderEnrichment.SourceAttribute {
+		case policy.SourceAttributeMSISDN:
+			value = p.MSISDN
+		}
+		if value != "" {
+			sessHE = dataplane.SessionHeaderEnrichment{Enabled: true, HeaderName: p.Policy.HeaderEnrichment.HeaderName, HeaderValue: value}
+			p.Log.Info(p.LogPrefix+": header enrichment enabled for session", "imsi", p.IMSI, "apn", p.APNName, "header", p.Policy.HeaderEnrichment.HeaderName)
+		} else {
+			p.Log.Warn(p.LogPrefix+": header enrichment configured for APN but session has no value for the configured source attribute, skipping", "imsi", p.IMSI, "apn", p.APNName)
+		}
+	}
+
 	// Stage C Phase 9: CCR-I before dataplane provisioning per TS 23.203
 	// §7.2's IP-CAN session establishment call flow — see
 	// docs/compliance/phase9-gx-diameter-client.md. gxSessionID/gxRules
@@ -169,9 +205,10 @@ func Establish(ctx context.Context, p Params) (*Result, error) {
 	}
 
 	provisioned, err := p.Provisioner.Provision(ctx, dataplane.SessionRef{
-		IMSI: p.IMSI, EBI: p.EBI, UEIP: p.UEIP, SGWUplinkFTEID: p.UplinkFTEID,
+		IMSI: p.IMSI, EBI: p.EBI, UEIP: p.UEIP, UEIPv6: p.UEIPv6, SGWUplinkFTEID: p.UplinkFTEID,
 		NetworkInstance: p.NetworkInstance, QoS: sessQoS,
-		Charging: dataplane.SessionCharging{Enabled: p.ChargingEnabled, InitialVolumeQuotaBytes: quotaBytes},
+		Charging:         dataplane.SessionCharging{Enabled: p.ChargingEnabled, InitialVolumeQuotaBytes: quotaBytes},
+		HeaderEnrichment: sessHE,
 	})
 	if err != nil {
 		p.Log.Error(p.LogPrefix+": dataplane provisioning failed", "imsi", p.IMSI, "error", err)

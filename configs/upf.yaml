@@ -53,3 +53,16 @@ metrics:
   listen: "0.0.0.0:9091"
 shutdown:
   timeout_seconds: 5
+
+# AF_XDP header-enrichment runtime (Stage F Phase 14b, internal/upf/
+# enrichrunner). Disabled by default. loopback_veth_local/_peer name a
+# pre-provisioned veth pair (this component does not create one itself);
+# the peer end must already have this UPF's XDP program attached, so
+# re-injected enriched frames get identical FIB/DSCP/counter treatment to
+# any other uplink flow.
+enrichment:
+  enabled: false
+  access_interface: "eth0"
+  queue_id: 0
+  loopback_veth_local: "enrich0"
+  loopback_veth_peer: "enrich0-peer"

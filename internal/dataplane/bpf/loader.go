@@ -34,6 +34,11 @@ func ensureMemlockRemoved() {
 const (
 	ActionForward uint8 = 1
 	ActionDrop    uint8 = 2
+	// ActionEnrich (Stage F Phase 14) matches ebpf/xdp_upf_gtpu.c's
+	// ACTION_ENRICH — only TCP dest-port-80 traffic on this uplink rule is
+	// redirected to the header-enrichment proxy; everything else on the
+	// same rule forwards exactly like ActionForward.
+	ActionEnrich uint8 = 3
 )
 
 // XDPDataplane manages the XDP GTP-U program and its BPF maps. It attaches
@@ -125,7 +130,7 @@ func NewWithMode(s5uIfname string, sgiIfnames []string, maxEntries int, driverMo
 		return nil, fmt.Errorf("bpf: load BPF spec: %w", err)
 	}
 	if maxEntries > 0 {
-		for _, name := range []string{"upf_ul_map", "upf_dl_map", "upf_rule_stats"} {
+		for _, name := range []string{"upf_ul_map", "upf_dl_map", "upf_dl6_map", "upf_rule_stats"} {
 			if m, ok := spec.Maps[name]; ok {
 				m.MaxEntries = uint32(maxEntries)
 			}
@@ -217,6 +222,42 @@ func (d *XDPDataplane) ConfigureConfig(unknownTEIDDrop bool, dscpEnabled bool, d
 	return nil
 }
 
+// SetEnrichLoopbackIfindex writes the singleton XDP config map's
+// enrich_loopback_ifindex field (Stage F Phase 14b) — the ifindex
+// internal/upf/enrichrunner re-injects enriched frames on, so
+// ACTION_ENRICH never redirects that already-enriched traffic a second
+// time (see struct upf_config's doc comment in ebpf/xdp_upf_gtpu.c).
+// Read-modify-write against the existing singleton entry so this does not
+// clobber whatever ConfigureConfig already set.
+func (d *XDPDataplane) SetEnrichLoopbackIfindex(ifindex uint32) error {
+	var key uint32
+	var val XdpUpfGtpuUpfConfig
+	if err := d.objs.UpfConfigMap.Lookup(key, &val); err != nil {
+		return fmt.Errorf("bpf: upf_config_map lookup: %w", err)
+	}
+	val.EnrichLoopbackIfindex = ifindex
+	if err := d.objs.UpfConfigMap.Update(key, val, ebpf.UpdateAny); err != nil {
+		return fmt.Errorf("bpf: upf_config_map update: %w", err)
+	}
+	return nil
+}
+
+// RegisterEnrichSocket registers fd (an AF_XDP socket's file descriptor,
+// internal/upf/enrichrunner.NewAFXDPSocket's return value) into
+// upf_enrich_xsks_map at queueID (Stage F Phase 14c). ebpf/xdp_upf_gtpu.c's
+// ACTION_ENRICH redirect (bpf_redirect_map(&upf_enrich_xsks_map,
+// ctx->rx_queue_index, XDP_PASS)) keys on the ingress RX queue index, so
+// the enrichment socket must be registered under the same queueID it was
+// opened on for redirected frames to actually reach it.
+func (d *XDPDataplane) RegisterEnrichSocket(queueID, fd int) error {
+	key := uint32(queueID)
+	val := uint32(fd)
+	if err := d.objs.UpfEnrichXsksMap.Update(key, val, ebpf.UpdateAny); err != nil {
+		return fmt.Errorf("bpf: upf_enrich_xsks_map update: %w", err)
+	}
+	return nil
+}
+
 func boolToU8(v bool) uint8 {
 	if v {
 		return 1
@@ -240,10 +281,22 @@ type QER struct {
 }
 
 // InstallULRule inserts or updates one uplink forwarding rule, keyed by
-// the UPF-allocated local uplink TEID.
-func (d *XDPDataplane) InstallULRule(teid uint32, ueIP netip.Addr, action uint8, counterID uint32, qer QER) error {
+// the UPF-allocated local uplink TEID. ueIPv4/ueIPv6 (Stage E Phase 13b)
+// are this bearer's anti-spoof addresses — either may be the invalid/zero
+// netip.Addr if the session has no address of that family; a dual-stack
+// bearer passes both, since one TEID can carry either family's inner
+// traffic (see planSession/sessionUEIPs).
+func (d *XDPDataplane) InstallULRule(teid uint32, ueIPv4, ueIPv6 netip.Addr, action uint8, counterID uint32, qer QER) error {
 	key := XdpUpfGtpuUpfUlKey{Teid: teid}
-	val := XdpUpfGtpuUpfUlValue{Action: action, UeIp: ipToU32(ueIP), CounterId: counterID}
+	val := XdpUpfGtpuUpfUlValue{Action: action, CounterId: counterID}
+	if ueIPv4.IsValid() {
+		val.HasIp4 = 1
+		val.UeIp = ipToU32(ueIPv4)
+	}
+	if ueIPv6.IsValid() {
+		val.HasIp6 = 1
+		val.UeIp6 = ip6ToBytes(ueIPv6)
+	}
 	val.Qer.GateOpen = boolToU8(qer.GateOpen)
 	val.Qer.DscpEnabled = boolToU8(qer.DSCPEnabled)
 	val.Qer.DscpValue = qer.DSCPValue
@@ -322,6 +375,53 @@ func (d *XDPDataplane) RemoveDLRule(ueIP netip.Addr, filter DLFilter) error {
 	return nil
 }
 
+// InstallDL6Rule is InstallDLRule's IPv6 analogue (Stage E Phase 13b),
+// keyed into the separate upf_dl6_map — see ebpf/xdp_upf_gtpu.c's
+// struct upf_dl6_key comment for why this is a second map rather than a
+// variable-length key in upf_dl_map. Every parameter beyond ueIP has the
+// exact same meaning as InstallDLRule's (the outer GTP-U transport this
+// project's dataplane builds is always IPv4 regardless of the inner UE
+// address family — see that file's header comment).
+func (d *XDPDataplane) InstallDL6Rule(ueIP netip.Addr, filter DLFilter, sgwTEID uint32, sgwIP, localIP netip.Addr, action uint8, counterID uint32, qer QER, innerDSCPEnabled bool, innerDSCPValue uint8) error {
+	key := XdpUpfGtpuUpfDl6Key{UeIp6: ip6ToBytes(ueIP)}
+	if filter.HasFilter {
+		key.Protocol = filter.Protocol
+		key.RemotePort = hostU16ToBE(filter.RemotePort)
+	}
+	val := XdpUpfGtpuUpfDlValue{
+		Action:    action,
+		SgwTeidBe: hostU32ToBE(sgwTEID),
+		SgwIp:     ipToU32(sgwIP),
+		LocalIp:   ipToU32(localIP),
+		CounterId: counterID,
+	}
+	val.Qer.GateOpen = boolToU8(qer.GateOpen)
+	val.Qer.DscpEnabled = boolToU8(qer.DSCPEnabled)
+	val.Qer.DscpValue = qer.DSCPValue
+	val.Qer.MbrKbps = qer.MBRKbps
+	val.InnerDscpEnabled = boolToU8(innerDSCPEnabled)
+	val.InnerDscpValue = innerDSCPValue
+	if err := d.objs.UpfDl6Map.Put(key, val); err != nil {
+		return fmt.Errorf("bpf: upf_dl6_map put ue_ip=%s: %w", ueIP, err)
+	}
+	return nil
+}
+
+// RemoveDL6Rule deletes an IPv6 downlink rule matching ueIP+filter.
+// Returns nil if not present.
+func (d *XDPDataplane) RemoveDL6Rule(ueIP netip.Addr, filter DLFilter) error {
+	key := XdpUpfGtpuUpfDl6Key{UeIp6: ip6ToBytes(ueIP)}
+	if filter.HasFilter {
+		key.Protocol = filter.Protocol
+		key.RemotePort = hostU16ToBE(filter.RemotePort)
+	}
+	err := d.objs.UpfDl6Map.Delete(key)
+	if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+		return fmt.Errorf("bpf: upf_dl6_map delete ue_ip=%s: %w", ueIP, err)
+	}
+	return nil
+}
+
 // InitStats creates a zeroed per-CPU entry in upf_rule_stats for counterID.
 // Must be called before traffic arrives for that counter, mirroring
 // vectorcore-sgw's InitStats — a PERCPU_HASH lookup does not auto-create
@@ -377,6 +477,21 @@ func ipToU32(a netip.Addr) uint32 {
 	}
 	b := a.As4() // network-byte-order (big-endian) IPv4 bytes, e.g. 10.45.0.2 -> [10,45,0,2]
 	return binary.LittleEndian.Uint32(b[:])
+}
+
+// ip6ToBytes (Stage E Phase 13b) converts an IPv6 netip.Addr to the
+// [16]uint8 array both XdpUpfGtpuUpfUlValue.UeIp6 and
+// XdpUpfGtpuUpfDl6Key.UeIp6 use. Unlike ipToU32's scalar __be32 fields,
+// a fixed byte array has no host/network-endianness ambiguity to correct
+// for — cilium/ebpf writes byte-array map fields verbatim, and As16()
+// already returns the address in its natural network-byte-order form, so
+// this is a direct copy, not a byte-order transform (contrast with
+// ipToU32's doc comment, which explains why *that* one needs one).
+func ip6ToBytes(a netip.Addr) [16]uint8 {
+	if !a.IsValid() {
+		return [16]uint8{}
+	}
+	return a.As16()
 }
 
 // hostU32ToBE converts a host-numeric value (e.g. TEID 0x12345678, meant to

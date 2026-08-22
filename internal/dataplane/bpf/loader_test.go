@@ -37,6 +37,26 @@ func TestIpToU32InvalidAddr(t *testing.T) {
 	}
 }
 
+// TestIp6ToBytes (Stage E Phase 13b) locks in that, unlike ipToU32, this
+// helper is a direct byte copy with no endianness transform — As16()
+// already returns network-byte-order bytes, and cilium/ebpf writes
+// [16]uint8 map fields verbatim (see ip6ToBytes's own doc comment for why
+// this differs from the scalar __be32 case).
+func TestIp6ToBytes(t *testing.T) {
+	ip := netip.MustParseAddr("2001:db8:45::2")
+	got := ip6ToBytes(ip)
+	want := ip.As16()
+	if got != want {
+		t.Errorf("ip6ToBytes(%s) = %v, want %v", ip, got, want)
+	}
+}
+
+func TestIp6ToBytesInvalidAddr(t *testing.T) {
+	if got := ip6ToBytes(netip.Addr{}); got != ([16]uint8{}) {
+		t.Errorf("ip6ToBytes(invalid) = %v, want zero", got)
+	}
+}
+
 // TestDedupSGiTargets locks in the Phase 4 fix-up's core correctness
 // property without needing real interfaces or BPF attach (unavailable in
 // this sandbox — see docs/compliance/phase4-xdp-ebpf-dataplane.md): given

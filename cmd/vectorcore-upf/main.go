@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"net"
 	"os"
 	"os/signal"
 	"runtime"
@@ -18,9 +19,41 @@ import (
 	"vectorcore-upf/internal/log"
 	"vectorcore-upf/internal/metrics"
 	"vectorcore-upf/internal/pfcp/transport"
+	"vectorcore-upf/internal/upf/enrichrunner"
 	upfmetrics "vectorcore-upf/internal/upf/metrics"
 	"vectorcore-upf/internal/upf/pfcpserver"
 )
+
+// pfcpSessionSource adapts a live *pfcpserver.Server into
+// enrichrunner.SessionSource (Stage F Phase 14c) — pfcpserver.Server.All()
+// already returns deep copies per session (see that method's doc comment),
+// so this adapter never exposes enrichrunner to live, concurrently-mutated
+// PFCP state, matching SessionSource's own doc comment in
+// internal/upf/enrichrunner/farlookup.go.
+type pfcpSessionSource struct {
+	srv *pfcpserver.Server
+}
+
+func (s pfcpSessionSource) All() []enrichrunner.SessionView {
+	sessions := s.srv.All()
+	out := make([]enrichrunner.SessionView, 0, len(sessions))
+	for _, sess := range sessions {
+		pdrs := make(map[uint16]enrichrunner.PDRView, len(sess.PDRs))
+		for id, pdr := range sess.PDRs {
+			pdrs[id] = enrichrunner.PDRView{LocalTEID: pdr.LocalTEID, FARID: pdr.FARID}
+		}
+		fars := make(map[uint32]enrichrunner.FARView, len(sess.FARs))
+		for id, far := range sess.FARs {
+			fars[id] = enrichrunner.FARView{
+				HasHeaderEnrichment: far.HasHeaderEnrichment,
+				HeaderName:          far.HeaderEnrichment.Name,
+				HeaderValue:         far.HeaderEnrichment.Value,
+			}
+		}
+		out = append(out, enrichrunner.SessionView{PDRs: pdrs, FARs: fars})
+	}
+	return out
+}
 
 var (
 	version   = "dev"
@@ -183,6 +216,67 @@ func main() {
 	// encap/decap) is added by Stage A Phase 4 per CLAUDE.md. This phase's
 	// UPF terminates PFCP and maintains full PDR/FAR state but moves no
 	// packets.
+
+	// Header enrichment AF_XDP runtime (Stage F Phase 14/14b/14c).
+	// Enrichment.Enabled defaults to false — no socket is opened and no
+	// interface is touched unless an operator explicitly turns this on
+	// (see internal/config/upf.EnrichmentConfig's doc comment).
+	var enrichRxSock *enrichrunner.AFXDPSocket
+	var enrichTxSock *enrichrunner.VethInjectSocket
+	if cfg.Enrichment.Enabled {
+		if dp == nil {
+			logger.Error("UPF: enrichment.enabled is true but dataplane.attach_on_start is false — header enrichment requires a working XDP dataplane")
+			os.Exit(1)
+		}
+		accessIface, err := net.InterfaceByName(cfg.Enrichment.AccessInterface)
+		if err != nil {
+			logger.Error("UPF: enrichment.access_interface lookup failed", "interface", cfg.Enrichment.AccessInterface, "error", err)
+			os.Exit(1)
+		}
+		localIface, err := net.InterfaceByName(cfg.Enrichment.LoopbackVethLocal)
+		if err != nil {
+			logger.Error("UPF: enrichment.loopback_veth_local lookup failed", "interface", cfg.Enrichment.LoopbackVethLocal, "error", err)
+			os.Exit(1)
+		}
+		peerIface, err := net.InterfaceByName(cfg.Enrichment.LoopbackVethPeer)
+		if err != nil {
+			logger.Error("UPF: enrichment.loopback_veth_peer lookup failed", "interface", cfg.Enrichment.LoopbackVethPeer, "error", err)
+			os.Exit(1)
+		}
+		// The XDP program compares ctx->ingress_ifindex (the PEER end,
+		// where re-injected frames actually ingress — see
+		// EnrichmentConfig's own doc comment) against this value to
+		// recognize already-enriched traffic, never the local end this
+		// process writes to.
+		if err := dp.SetEnrichLoopbackIfindex(uint32(peerIface.Index)); err != nil {
+			logger.Error("UPF: failed to configure enrichment loopback ifindex", "error", err)
+			os.Exit(1)
+		}
+		enrichRxSock, err = enrichrunner.NewAFXDPSocket(accessIface.Index, cfg.Enrichment.QueueID)
+		if err != nil {
+			logger.Error("UPF: failed to open AF_XDP enrichment socket", "interface", cfg.Enrichment.AccessInterface, "queue", cfg.Enrichment.QueueID, "error", err)
+			os.Exit(1)
+		}
+		if err := dp.RegisterEnrichSocket(cfg.Enrichment.QueueID, enrichRxSock.FD()); err != nil {
+			logger.Error("UPF: failed to register enrichment AF_XDP socket into upf_enrich_xsks_map", "error", err)
+			os.Exit(1)
+		}
+		enrichTxSock, err = enrichrunner.NewVethInjectSocket(localIface.Index)
+		if err != nil {
+			logger.Error("UPF: failed to open enrichment loopback injection socket", "interface", cfg.Enrichment.LoopbackVethLocal, "error", err)
+			os.Exit(1)
+		}
+		fars := enrichrunner.NewSessionFARLookup(pfcpSessionSource{srv: pfcpSrv})
+		enrichRunner := enrichrunner.New(enrichRxSock, enrichTxSock, fars, logger.Logger)
+		go func() {
+			if err := enrichRunner.Run(ctx); err != nil && ctx.Err() == nil {
+				logger.Error("UPF: header enrichment runner stopped unexpectedly", "error", err)
+			}
+		}()
+		logger.Info("UPF: header enrichment runtime started",
+			"access_interface", cfg.Enrichment.AccessInterface, "queue_id", cfg.Enrichment.QueueID,
+			"loopback_local", cfg.Enrichment.LoopbackVethLocal, "loopback_peer", cfg.Enrichment.LoopbackVethPeer)
+	}
 
 	logger.Info("VectorCore UPF ready",
 		"api", cfg.API.Listen,

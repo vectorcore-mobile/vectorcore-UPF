@@ -26,6 +26,21 @@ type FTEID struct {
 	IPv4 netip.Addr
 }
 
+// ueIPAddressDestIE (Stage E Phase 13) builds the correct downlink-
+// matching UE IP Address IE variant for whichever of v4/v6 are valid —
+// dedicated bearers (bearer.UEIP alone, below) stay IPv4-only this phase,
+// only the default bearer's PDI (sess.UEIP/UEIPv6) can be dual-stack.
+func ueIPAddressDestIE(v4, v6 netip.Addr) *ie.IE {
+	switch {
+	case v4.IsValid() && v6.IsValid():
+		return ie.NewUEIPAddressDestV4V6(v4, v6)
+	case v6.IsValid():
+		return ie.NewUEIPAddressDestV6(v6)
+	default:
+		return ie.NewUEIPAddressDest(v4)
+	}
+}
+
 // SessionRef is what a Provisioner needs to provision user-plane state
 // for a new session's default bearer.
 type SessionRef struct {
@@ -33,6 +48,11 @@ type SessionRef struct {
 	EBI  uint8
 	// UEIP is the allocated UE IPv4 address — the downlink PDR match key.
 	UEIP netip.Addr
+	// UEIPv6 (Stage E Phase 13) is this session's allocated /64 prefix
+	// address, valid when the PDN Type is IPv6 or IPv4v6 — see
+	// internal/smf/attach.Params.UEIPv6's doc comment. Zero value if this
+	// session is IPv4-only.
+	UEIPv6 netip.Addr
 	// SGWUplinkFTEID is the SGW-U's S5/S8-U F-TEID (Bearer Context
 	// instance 2 from the Create Session Request), used as the downlink
 	// FAR's Outer Header Creation target. Zero value if the SGW didn't
@@ -60,6 +80,12 @@ type SessionRef struct {
 	// package's existing "test double with no policy concept is still a
 	// valid session" pattern for QoS above.
 	Charging SessionCharging
+	// HeaderEnrichment (Stage F Phase 14) is this session's resolved
+	// header-enrichment content, already computed by internal/smf/attach
+	// from this APN's policy.HeaderEnrichmentRule and the session's
+	// MSISDN — same "already-resolved, not a policy decision this package
+	// makes" separation as QoS/Charging above.
+	HeaderEnrichment SessionHeaderEnrichment
 }
 
 // SessionCharging is what PFCPProvisioner needs to build this session's
@@ -72,6 +98,21 @@ type SessionCharging struct {
 	// provision at session establishment — from local config until Gy
 	// (Phase 10b, not yet built) can grant a real OCS-issued quota.
 	InitialVolumeQuotaBytes uint64
+}
+
+// SessionHeaderEnrichment (Stage F Phase 14) is this session's resolved
+// header-enrichment content, or the zero value if disabled for this
+// session's APN. Provision attaches this to the uplink FAR's Forwarding
+// Parameters as a Header Enrichment IE (TS 29.244 §8.2.67) when Enabled —
+// see PFCPProvisioner.Provision's Create FAR construction.
+type SessionHeaderEnrichment struct {
+	Enabled bool
+	// HeaderName/Value are already fully resolved (the operator-configured
+	// header name, and the session's actual attribute value, e.g. MSISDN)
+	// by the time they reach here — this package/the UPF never resolves
+	// subscriber data itself (rule C2/C21).
+	HeaderName  string
+	HeaderValue string
 }
 
 // SessionQoS is what PFCPProvisioner needs to build this session's QER and
@@ -333,6 +374,15 @@ func (p *PFCPProvisioner) Provision(ctx context.Context, sess SessionRef) (Provi
 		// ever naming a Linux interface itself.
 		fwdParams1 = append(fwdParams1, ie.NewNetworkInstance(sess.NetworkInstance))
 	}
+	if sess.HeaderEnrichment.Enabled {
+		// Stage F Phase 14: TS 29.244 §5.2.3 — "the CP function may
+		// provide the UP function with header enrichment information for
+		// uplink traffic, by including one or more Header Enrichment
+		// IE(s) in the FAR['s Forwarding Parameters]." One IE this phase
+		// (this project's HeaderEnrichmentRule supports exactly one
+		// header per APN — see that type's doc comment).
+		fwdParams1 = append(fwdParams1, ie.NewHeaderEnrichment(ie.HeaderTypeHTTP, sess.HeaderEnrichment.HeaderName, sess.HeaderEnrichment.HeaderValue))
+	}
 	createFAR1 := ie.NewCreateFAR(
 		ie.NewFARID(farIDUplink),
 		ie.NewApplyAction(ie.ApplyActionFORW),
@@ -342,7 +392,7 @@ func (p *PFCPProvisioner) Provision(ctx context.Context, sess SessionRef) (Provi
 	pdr2Children := []*ie.IE{
 		ie.NewPDRID(pdrIDDownlink),
 		ie.NewPrecedence(200),
-		ie.NewPDI(ie.NewSourceInterface(ie.InterfaceCore), ie.NewUEIPAddressDest(sess.UEIP)),
+		ie.NewPDI(ie.NewSourceInterface(ie.InterfaceCore), ueIPAddressDestIE(sess.UEIP, sess.UEIPv6)),
 		ie.NewFARID(farIDDownlink),
 		ie.NewQERID(qerIDDefault),
 	}

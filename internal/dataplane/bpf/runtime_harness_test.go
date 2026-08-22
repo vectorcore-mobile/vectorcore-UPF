@@ -295,6 +295,48 @@ func buildIPFrameWithTOS(srcMAC, dstMAC net.HardwareAddr, srcIP, dstIP net.IP, t
 	return frame
 }
 
+// buildIPv6Frame (Stage E Phase 13b) is buildIPFrame's IPv6 analogue —
+// used both directly (a plain downlink-side v6 frame arriving from SGi)
+// and via stripEth to build a v6 T-PDU for buildGPDUFrame's innerTPDU
+// parameter (buildGPDUFrame itself is already inner-family-agnostic — it
+// just embeds innerTPDU as opaque bytes after the GTP-U header, matching
+// how the real BPF program's outer transport stays IPv4 regardless of
+// the inner family — see ebpf/xdp_upf_gtpu.c's file header comment).
+func buildIPv6Frame(srcMAC, dstMAC net.HardwareAddr, srcIP, dstIP net.IP, payload []byte) []byte {
+	return buildIPv6FrameWithTC(srcMAC, dstMAC, srcIP, dstIP, 0, payload)
+}
+
+func buildIPv6FrameWithTC(srcMAC, dstMAC net.HardwareAddr, srcIP, dstIP net.IP, trafficClass uint8, payload []byte) []byte {
+	udp := make([]byte, 8, 8+len(payload))
+	binary.BigEndian.PutUint16(udp[0:2], 40000)
+	binary.BigEndian.PutUint16(udp[2:4], 9)
+	binary.BigEndian.PutUint16(udp[4:6], uint16(8+len(payload)))
+	binary.BigEndian.PutUint16(udp[6:8], 0)
+	udp = append(udp, payload...)
+
+	// RFC 8200 §3 fixed 40-byte header: byte0 = version(4)|TC-high(4),
+	// byte1 = TC-low(4)|flow-label-high(4).
+	ip6 := make([]byte, 40)
+	ip6[0] = 0x60 | (trafficClass >> 4)
+	ip6[1] = (trafficClass & 0x0F) << 4
+	binary.BigEndian.PutUint16(ip6[4:6], uint16(len(udp)))
+	ip6[6] = unix.IPPROTO_UDP
+	ip6[7] = 64 // hop limit
+	copy(ip6[8:24], srcIP.To16())
+	copy(ip6[24:40], dstIP.To16())
+
+	eth := make([]byte, 14)
+	copy(eth[0:6], dstMAC)
+	copy(eth[6:12], srcMAC)
+	binary.BigEndian.PutUint16(eth[12:14], unix.ETH_P_IPV6)
+
+	frame := make([]byte, 0, len(eth)+len(ip6)+len(udp))
+	frame = append(frame, eth...)
+	frame = append(frame, ip6...)
+	frame = append(frame, udp...)
+	return frame
+}
+
 // buildGPDUFrame constructs a full Ethernet/IPv4/UDP/GTP-U G-PDU frame
 // carrying innerPayload (a plain IPv4/UDP "T-PDU", built with buildIPFrame
 // minus its own Ethernet header) as the tunnel payload. GTP-U header wire
@@ -398,6 +440,54 @@ func parseIPFrame(b []byte) (parsedIPFrame, bool) {
 		srcIP:   net.IP(append([]byte{}, b[ipStart+12:ipStart+16]...)),
 		dstIP:   net.IP(append([]byte{}, b[ipStart+16:ipStart+20]...)),
 		tos:     b[ipStart+1],
+		payload: append([]byte{}, b[udpStart+8:]...),
+	}, true
+}
+
+// captureIPv6 is captureIP's IPv6 analogue (Stage E Phase 13b) — reads
+// frames from fd until one parses as a plain (non-GTP-U) IPv6/UDP frame,
+// or times out.
+func captureIPv6(fd int) (parsedIPFrame, bool) {
+	buf := make([]byte, 2048)
+	for {
+		n, err := unix.Read(fd, buf)
+		if err != nil {
+			return parsedIPFrame{}, false
+		}
+		if pf, ok := parseIPv6Frame(buf[:n]); ok {
+			pf.raw = append([]byte{}, buf[:n]...)
+			return pf, true
+		}
+	}
+}
+
+func parseIPv6Frame(b []byte) (parsedIPFrame, bool) {
+	const ethLen = 14
+	const ip6Len = 40
+	if len(b) < ethLen+ip6Len+8 {
+		return parsedIPFrame{}, false
+	}
+	if binary.BigEndian.Uint16(b[12:14]) != unix.ETH_P_IPV6 {
+		return parsedIPFrame{}, false
+	}
+	ipStart := ethLen
+	if b[ipStart]>>4 != 6 {
+		return parsedIPFrame{}, false
+	}
+	udpStart := ipStart + ip6Len // fixed header, no extension headers in this harness
+	if udpStart+8 > len(b) {
+		return parsedIPFrame{}, false
+	}
+	if b[ipStart+6] != unix.IPPROTO_UDP {
+		return parsedIPFrame{}, false
+	}
+	// Traffic Class reassembly per RFC 8200 §3 — see apply_dscp_v6's
+	// mirror-image comment in ebpf/xdp_upf_gtpu.c.
+	tc := (b[ipStart] << 4) | (b[ipStart+1] >> 4)
+	return parsedIPFrame{
+		srcIP:   net.IP(append([]byte{}, b[ipStart+8:ipStart+24]...)),
+		dstIP:   net.IP(append([]byte{}, b[ipStart+24:ipStart+40]...)),
+		tos:     tc,
 		payload: append([]byte{}, b[udpStart+8:]...),
 	}, true
 }

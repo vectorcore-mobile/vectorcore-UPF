@@ -456,6 +456,57 @@ func TestSessionEstablishment_RejectsMalformedCreateFAR(t *testing.T) {
 	}
 }
 
+// uplinkFARWithHeaderEnrichment is uplinkFAR with a Header Enrichment IE
+// on its Forwarding Parameters (Stage F Phase 14, TS 29.244 §5.2.3/§8.2.67).
+func uplinkFARWithHeaderEnrichment(headerName, headerValue string) *ie.IE {
+	return ie.NewCreateFAR(ie.NewFARID(1), ie.NewApplyAction(ie.ApplyActionFORW),
+		ie.NewForwardingParameters(
+			ie.NewDestinationInterface(ie.InterfaceCore),
+			ie.NewHeaderEnrichment(ie.HeaderTypeHTTP, headerName, headerValue),
+		))
+}
+
+// TestSessionEstablishment_HeaderEnrichmentStoredOnFAR (Stage F Phase 14)
+// is a real, live PFCP round trip proving the UP function actually stores
+// a Header Enrichment IE it receives on an uplink FAR's Forwarding
+// Parameters — not just that the IE parses in isolation (already proven
+// by internal/pfcp/ie's own wire test).
+func TestSessionEstablishment_HeaderEnrichmentStoredOnFAR(t *testing.T) {
+	h := newHarness(t)
+	h.associate(t)
+
+	resp := establish(t, h, 0xC0FFEE, []*ie.IE{uplinkPDR(), downlinkPDR(netip.MustParseAddr("10.45.0.2"))},
+		[]*ie.IE{uplinkFARWithHeaderEnrichment("X-WAP-Network-Client-MSISDN", "15551234567"), downlinkFARWithOHC(0xCAFEBABE, netip.MustParseAddr("192.0.2.10"))})
+	cause, _ := resp.Cause.CauseValue()
+	if cause != ie.CauseRequestAccepted {
+		t.Fatalf("cause = %d, want accepted", cause)
+	}
+	upFSEID, err := resp.UPFSEID.FSEIDValue()
+	if err != nil {
+		t.Fatalf("UPFSEID: %v", err)
+	}
+	sess, ok := h.srv.Session(upFSEID.SEID)
+	if !ok {
+		t.Fatalf("no server-side session for UP-SEID %d", upFSEID.SEID)
+	}
+	far := sess.FARs[1]
+	if far == nil {
+		t.Fatal("FAR 1 (uplink) not found")
+	}
+	if !far.HasHeaderEnrichment {
+		t.Fatal("far.HasHeaderEnrichment = false, want true")
+	}
+	if far.HeaderEnrichment.Name != "X-WAP-Network-Client-MSISDN" || far.HeaderEnrichment.Value != "15551234567" {
+		t.Fatalf("far.HeaderEnrichment = %+v, want {Name:X-WAP-Network-Client-MSISDN Value:15551234567}", far.HeaderEnrichment)
+	}
+	// The downlink FAR (and an uplink FAR without the IE at all — see
+	// uplinkFAR() used throughout the rest of this file) must never pick
+	// up Header Enrichment content it wasn't given.
+	if sess.FARs[2].HasHeaderEnrichment {
+		t.Fatal("downlink FAR unexpectedly has HasHeaderEnrichment = true")
+	}
+}
+
 // ── Session Modification ─────────────────────────────────────────────────
 
 func TestSessionModification_UpdatesFARState(t *testing.T) {

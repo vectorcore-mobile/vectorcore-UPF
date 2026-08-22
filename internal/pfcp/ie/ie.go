@@ -73,6 +73,11 @@ const (
 	TypeTransportLevelMarking uint16 = 30  // "30 | Transport Level Marking | Extendable / Clause 8.2.12"
 	TypeQERID                 uint16 = 109 // "109 | QER ID | Extendable / Clause 8.2.75 | 4"
 
+	// TypeHeaderEnrichment (Stage F Phase 14) per Table 8.1.2-1, extracted
+	// via the document.xml byte-offset method: Figure 8.2.67-1's own octet
+	// 1-2 field reads "Type = 98 (decimal)".
+	TypeHeaderEnrichment uint16 = 98
+
 	// TypeRemoveQER (Stage B Phase 8 — dedicated bearer removal) per Table
 	// 8.1.2-1: "18 | Remove QER | Extendable / Table 7.5.4.9". RemovePDR
 	// (15) and RemoveFAR (16) are already defined above (Stage A Phase 3).
@@ -167,11 +172,15 @@ const (
 )
 
 // UP Function Features bit flags per TS 29.244 Rel-15 §8.2.25 Table
-// 8.2.25-1. Only FTUP is needed this phase (the UPF advertises support for
-// allocating F-TEIDs via the F-TEID CHOOSE mechanism, which every uplink
-// PDR in this phase's model relies on).
+// 8.2.25-1. FTUP is needed from Stage A (F-TEID CHOOSE). HEEU is added
+// Stage F Phase 14 (Header Enrichment of Uplink traffic) — extracted via
+// the document.xml byte-offset method (Phase 13's established fallback for
+// .docx figures python-docx's table API does not surface), table text:
+// "5/ 7 HEEU Sxb, Sxc, N4 Header Enrichment of Uplink traffic is supported
+// by the UP function." — octet 5 bit 7 = 2^(7-1) = 0x40.
 const (
 	UPFunctionFeaturesFTUP uint8 = 0x10 // Table 8.2.25-1: "5/5 | FTUP | ... F-TEID allocation / release in the UP function is supported" — octet 5 bit 5 = 2^(5-1) = 0x10.
+	UPFunctionFeaturesHEEU uint8 = 0x40 // Table 8.2.25-1: "5/7 | HEEU | ... Header Enrichment of Uplink traffic is supported by the UP function" — octet 5 bit 7 = 2^(7-1) = 0x40.
 )
 
 // Gate Status values per TS 29.244 Rel-15 §8.2.7 Tables 8.2.7-1 (UL Gate)
@@ -617,22 +626,75 @@ func NewUEIPAddressDest(v4 netip.Addr) *IE {
 	return &IE{Type: TypeUEIPAddress, Value: val}
 }
 
-// UEIPAddressValue decodes a UE IP Address IE's IPv4 address (this phase
-// only handles the V4 case).
-func (i *IE) UEIPAddressValue() (netip.Addr, error) {
+// NewUEIPAddressDestV6 builds a downlink-matching UE IP Address IE
+// carrying only an IPv6 address, per §8.2.62 Figure 8.2.62-1: flags(1)=
+// V6|SD | IPv6(16). IPv6D (bit 4) is left 0 — "otherwise the UP function
+// shall consider IPv6 prefix is default /64" (quoted extract, same figure)
+// — this project never allocates any other length (Stage E Phase 13).
+// Per the spec's own note on this IE, "the UP function shall only use the
+// IPv6 prefix part and ignore the interface identifier part" when
+// matching, so a zero/placeholder Interface Identifier here is correct.
+func NewUEIPAddressDestV6(v6 netip.Addr) *IE {
+	val := make([]byte, 1, 17)
+	val[0] = UEIPAddressFlagV6 | UEIPAddressFlagSD
+	a16 := v6.As16()
+	val = append(val, a16[:]...)
+	return &IE{Type: TypeUEIPAddress, Value: val}
+}
+
+// NewUEIPAddressDestV4V6 builds a downlink-matching UE IP Address IE
+// carrying both addresses (PDN type IPv4v6), per §8.2.62 Figure 8.2.62-1's
+// field order: IPv4 address first ("m to (m+3)"), then IPv6 address ("p to
+// (p+15)") — the reverse order from GTPv2-C's PAA IE, verified
+// independently (see internal/gtpv2/ie.NewPAAIPv4v6's own doc comment).
+func NewUEIPAddressDestV4V6(v4, v6 netip.Addr) *IE {
+	val := make([]byte, 1, 21)
+	val[0] = UEIPAddressFlagV4 | UEIPAddressFlagV6 | UEIPAddressFlagSD
+	a4 := v4.As4()
+	val = append(val, a4[:]...)
+	a16 := v6.As16()
+	val = append(val, a16[:]...)
+	return &IE{Type: TypeUEIPAddress, Value: val}
+}
+
+// UEIPAddress is a decoded UE IP Address IE, both address families
+// present when the PDI matched a dual-stack (IPv4v6) session.
+type UEIPAddress struct {
+	IPv4 netip.Addr
+	IPv6 netip.Addr
+}
+
+// UEIPAddressValue decodes a UE IP Address IE's address(es) per §8.2.62
+// Figure 8.2.62-1's field order (IPv4 field before IPv6 field when both
+// flags are set).
+func (i *IE) UEIPAddressValue() (UEIPAddress, error) {
 	if i.Type != TypeUEIPAddress {
-		return netip.Addr{}, fmt.Errorf("IE type %d is not UE IP Address (%d)", i.Type, TypeUEIPAddress)
+		return UEIPAddress{}, fmt.Errorf("IE type %d is not UE IP Address (%d)", i.Type, TypeUEIPAddress)
 	}
 	if len(i.Value) < 1 {
-		return netip.Addr{}, fmt.Errorf("UE IP Address IE too short")
+		return UEIPAddress{}, fmt.Errorf("UE IP Address IE too short")
 	}
-	if i.Value[0]&UEIPAddressFlagV4 == 0 {
-		return netip.Addr{}, fmt.Errorf("UE IP Address IE has no IPv4 address (V4 flag not set)")
+	flags := i.Value[0]
+	var out UEIPAddress
+	off := 1
+	if flags&UEIPAddressFlagV4 != 0 {
+		if len(i.Value) < off+4 {
+			return UEIPAddress{}, fmt.Errorf("UE IP Address IE with V4=1 too short: %d bytes (need %d)", len(i.Value), off+4)
+		}
+		out.IPv4 = netip.AddrFrom4([4]byte(i.Value[off : off+4]))
+		off += 4
 	}
-	if len(i.Value) < 5 {
-		return netip.Addr{}, fmt.Errorf("UE IP Address IE with V4=1 too short: %d bytes (need 5)", len(i.Value))
+	if flags&UEIPAddressFlagV6 != 0 {
+		if len(i.Value) < off+16 {
+			return UEIPAddress{}, fmt.Errorf("UE IP Address IE with V6=1 too short: %d bytes (need %d)", len(i.Value), off+16)
+		}
+		out.IPv6 = netip.AddrFrom16([16]byte(i.Value[off : off+16]))
+		off += 16
 	}
-	return netip.AddrFrom4([4]byte(i.Value[1:5])), nil
+	if flags&(UEIPAddressFlagV4|UEIPAddressFlagV6) == 0 {
+		return UEIPAddress{}, fmt.Errorf("UE IP Address IE has neither V4 nor V6 flag set")
+	}
+	return out, nil
 }
 
 // NewOuterHeaderRemoval builds an Outer Header Removal IE per TS 29.244
@@ -877,6 +939,76 @@ func (i *IE) SDFFilterValue() (SDFFilter, error) {
 		return SDFFilter{}, fmt.Errorf("SDF Filter: unsupported Flow Description length %d (only this project's fixed 3-octet protocol+port encoding is supported)", fdLen)
 	}
 	return SDFFilter{Protocol: fd[0], RemotePort: uint16(fd[1])<<8 | uint16(fd[2])}, nil
+}
+
+// HeaderTypeHTTP is TS 29.244 Rel-15 Table 8.2.67-1's Header Type value
+// for HTTP — extracted via the document.xml byte-offset method: "Header
+// Type Value (Decimal) HTTP 0 Spare, for future use. 1 to 31". This is the
+// only Header Type this project's Stage F Phase 14 uses or accepts.
+const HeaderTypeHTTP uint8 = 0
+
+// HeaderEnrichment is a decoded Header Enrichment IE (Stage F Phase 14).
+type HeaderEnrichment struct {
+	HeaderType uint8
+	Name       string
+	Value      string
+}
+
+// NewHeaderEnrichment builds a Header Enrichment IE per TS 29.244 Rel-15
+// §8.2.67 Figure 8.2.67-1, extracted via the document.xml byte-offset
+// method (python-docx's table API does not surface this embedded figure,
+// same class of gap as Phase 13's PAA/UE IP Address figures):
+//
+//	"1 to 2 Type = 98 (decimal) / 3 to 4 Length = n / 5 Spare Header Type /
+//	 6 Length of Header Field Name / 7 to m Header Field Name / p Length
+//	 of Header Field Value / (p+1) to q Header Field Value"
+//
+// Octet 5's low 5 bits carry Header Type (bits 8-6 spare, matching Table
+// 8.2.67-1's single-octet enumeration domain of 0-31); Header Field
+// Name/Value are each a 1-octet length prefix followed by the OctetString
+// content — "For a HTTP Header Type, the contents of the Header Field Name
+// and Header Field Value shall comply with the HTTP header field format
+// (see clause 3.2 of IETF RFC 7230 [23])." name/value are not validated
+// against RFC 7230's grammar here (the operator-configured header name and
+// the SMF-resolved value, e.g. an MSISDN, are both trusted local/session
+// data, not untrusted wire input at construction time — the untrusted-input
+// side is HeaderEnrichmentValue's parser, below).
+func NewHeaderEnrichment(headerType uint8, name, value string) *IE {
+	v := make([]byte, 0, 2+len(name)+len(value))
+	v = append(v, headerType&0x1F)
+	v = append(v, byte(len(name)))
+	v = append(v, name...)
+	v = append(v, byte(len(value)))
+	v = append(v, value...)
+	return &IE{Type: TypeHeaderEnrichment, Value: v}
+}
+
+// HeaderEnrichmentValue decodes a Header Enrichment IE, per Figure
+// 8.2.67-1's byte layout — this is the untrusted-input parsing path (the
+// UPF decoding what a peer/CP function sent over PFCP), see
+// FuzzParseIEs's seed corpus for coverage.
+func (i *IE) HeaderEnrichmentValue() (HeaderEnrichment, error) {
+	if i.Type != TypeHeaderEnrichment {
+		return HeaderEnrichment{}, fmt.Errorf("IE type %d is not Header Enrichment (%d)", i.Type, TypeHeaderEnrichment)
+	}
+	v := i.Value
+	if len(v) < 2 {
+		return HeaderEnrichment{}, fmt.Errorf("Header Enrichment IE too short: %d bytes", len(v))
+	}
+	headerType := v[0] & 0x1F
+	nameLen := int(v[1])
+	v = v[2:]
+	if len(v) < nameLen+1 {
+		return HeaderEnrichment{}, fmt.Errorf("Header Enrichment IE: truncated Header Field Name (want %d bytes, have %d)", nameLen, len(v))
+	}
+	name := string(v[:nameLen])
+	v = v[nameLen:]
+	valueLen := int(v[0])
+	v = v[1:]
+	if len(v) < valueLen {
+		return HeaderEnrichment{}, fmt.Errorf("Header Enrichment IE: truncated Header Field Value (want %d bytes, have %d)", valueLen, len(v))
+	}
+	return HeaderEnrichment{HeaderType: headerType, Name: name, Value: string(v[:valueLen])}, nil
 }
 
 // NewTransportLevelMarking builds a Transport Level Marking IE per TS

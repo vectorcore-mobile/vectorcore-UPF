@@ -132,8 +132,45 @@ func TestUEIPAddressWireFormat(t *testing.T) {
 		t.Fatalf("NewUEIPAddressDest.Marshal() = % x, want % x", got, want)
 	}
 	decoded, err := (&ie.IE{Type: ie.TypeUEIPAddress, Value: got[4:]}).UEIPAddressValue()
-	if err != nil || decoded != addr {
-		t.Fatalf("UEIPAddressValue = %v err=%v, want %v", decoded, err, addr)
+	if err != nil || decoded.IPv4 != addr {
+		t.Fatalf("UEIPAddressValue = %+v err=%v, want IPv4=%v", decoded, err, addr)
+	}
+}
+
+// TestUEIPAddressWireFormat_IPv6 derives the golden vector from TS 29.244
+// Rel-15 §8.2.62 Figure 8.2.62-1: flags(V6=bit1=0x01, S/D=bit3=0x04) |
+// IPv6(16). IPv6D (bit4) left 0 per the spec's own default-/64 note.
+func TestUEIPAddressWireFormat_IPv6(t *testing.T) {
+	addr := netip.MustParseAddr("2001:db8:45::1")
+	got := ie.NewUEIPAddressDestV6(addr).Marshal()
+	addr16 := addr.As16()
+	want := append([]byte{0x00, 0x5D, 0x00, 17, 0x05}, addr16[:]...) // flags=V6|SD=0x01|0x04=0x05
+	if !bytes.Equal(got, want) {
+		t.Fatalf("NewUEIPAddressDestV6.Marshal() = % x, want % x", got, want)
+	}
+	decoded, err := (&ie.IE{Type: ie.TypeUEIPAddress, Value: got[4:]}).UEIPAddressValue()
+	if err != nil || decoded.IPv6 != addr || decoded.IPv4.IsValid() {
+		t.Fatalf("UEIPAddressValue = %+v err=%v, want IPv6=%v IPv4=invalid", decoded, err, addr)
+	}
+}
+
+// TestUEIPAddressWireFormat_IPv4v6 proves the dual-stack field order:
+// IPv4 field before IPv6 field (per Figure 8.2.62-1's "m to (m+3)" then
+// "p to (p+15)" ordering) — the reverse of GTPv2-C's PAA IE.
+func TestUEIPAddressWireFormat_IPv4v6(t *testing.T) {
+	v4 := netip.MustParseAddr("10.45.0.7")
+	v6 := netip.MustParseAddr("2001:db8:45::1")
+	got := ie.NewUEIPAddressDestV4V6(v4, v6).Marshal()
+	want := []byte{0x00, 0x5D, 0x00, 21, 0x07} // flags=V4|V6|SD=0x02|0x01|0x04=0x07
+	v4b, v6b := v4.As4(), v6.As16()
+	want = append(want, v4b[:]...)
+	want = append(want, v6b[:]...)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("NewUEIPAddressDestV4V6.Marshal() = % x, want % x", got, want)
+	}
+	decoded, err := (&ie.IE{Type: ie.TypeUEIPAddress, Value: got[4:]}).UEIPAddressValue()
+	if err != nil || decoded.IPv4 != v4 || decoded.IPv6 != v6 {
+		t.Fatalf("UEIPAddressValue = %+v err=%v, want IPv4=%v IPv6=%v", decoded, err, v4, v6)
 	}
 }
 
@@ -452,6 +489,55 @@ func TestTransportLevelMarkingWireFormat(t *testing.T) {
 	}
 }
 
+// TestHeaderEnrichmentWireFormat is a golden-byte test derived by hand
+// from TS 29.244 Rel-15 Figure 8.2.67-1 (not from the encoder's own
+// output, per C6/C14): Type=98 (0x0062), then value = [Header Type
+// (1 octet, low 5 bits)] [Name Length] [Name] [Value Length] [Value].
+// Header Type=HTTP(0), Name="X-MSISDN" (8 octets), Value="1234" (4
+// octets): value length = 1+1+8+1+4 = 15 (0x0F).
+func TestHeaderEnrichmentWireFormat(t *testing.T) {
+	got := ie.NewHeaderEnrichment(ie.HeaderTypeHTTP, "X-MSISDN", "1234").Marshal()
+	want := []byte{
+		0x00, 0x62, // Type = 98
+		0x00, 0x0F, // Length = 15
+		0x00,                                   // Header Type = HTTP(0), spare bits 8-6 zero
+		0x08,                                   // Length of Header Field Name = 8
+		'X', '-', 'M', 'S', 'I', 'S', 'D', 'N', // Header Field Name
+		0x04,               // Length of Header Field Value = 4
+		'1', '2', '3', '4', // Header Field Value
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("NewHeaderEnrichment(...).Marshal() = % x, want % x", got, want)
+	}
+	decoded, err := (&ie.IE{Type: ie.TypeHeaderEnrichment, Value: got[4:]}).HeaderEnrichmentValue()
+	if err != nil {
+		t.Fatalf("HeaderEnrichmentValue: %v", err)
+	}
+	if decoded.HeaderType != ie.HeaderTypeHTTP || decoded.Name != "X-MSISDN" || decoded.Value != "1234" {
+		t.Fatalf("HeaderEnrichmentValue = %+v, want {HeaderType:0 Name:X-MSISDN Value:1234}", decoded)
+	}
+}
+
+// TestHeaderEnrichmentValue_TruncatedName/Value prove the parser rejects
+// truncated Header Field Name/Value regions rather than reading past the
+// declared length or panicking (C20-adjacent — this is exactly the shape
+// FuzzParseIEs's seed corpus below also exercises).
+func TestHeaderEnrichmentValue_TruncatedName(t *testing.T) {
+	// Header Type=0, NameLen=8 but only 3 bytes of name follow.
+	v := []byte{0x00, 0x08, 'X', '-', 'M'}
+	if _, err := (&ie.IE{Type: ie.TypeHeaderEnrichment, Value: v}).HeaderEnrichmentValue(); err == nil {
+		t.Fatal("HeaderEnrichmentValue accepted a truncated Header Field Name, want error")
+	}
+}
+
+func TestHeaderEnrichmentValue_TruncatedValue(t *testing.T) {
+	// Header Type=0, NameLen=1, Name="X", ValueLen=4 but only 1 byte follows.
+	v := []byte{0x00, 0x01, 'X', 0x04, '1'}
+	if _, err := (&ie.IE{Type: ie.TypeHeaderEnrichment, Value: v}).HeaderEnrichmentValue(); err == nil {
+		t.Fatal("HeaderEnrichmentValue accepted a truncated Header Field Value, want error")
+	}
+}
+
 // TestCreateQERGroupedRoundTrip verifies the Create QER grouped IE
 // (Type=7, TS 29.244 Rel-15 Table 7.5.2.5-1) carries QER ID, Gate Status,
 // and MBR children correctly.
@@ -569,6 +655,9 @@ func FuzzParseIEs(f *testing.F) {
 		ie.NewFTEIDv4(0xDEADBEEF, netip.MustParseAddr("192.0.2.1")).Marshal(),
 		ie.NewFSEID(1, netip.MustParseAddr("172.16.0.9")).Marshal(),
 		ie.NewUEIPAddressDest(netip.MustParseAddr("10.45.0.7")).Marshal(),
+		// Stage E Phase 13: IPv6 and dual-stack UE IP Address.
+		ie.NewUEIPAddressDestV6(netip.MustParseAddr("2001:db8:45::1")).Marshal(),
+		ie.NewUEIPAddressDestV4V6(netip.MustParseAddr("10.45.0.7"), netip.MustParseAddr("2001:db8:45::1")).Marshal(),
 		ie.NewOuterHeaderCreation(ie.OHCDescGTPUUDPIPv4, 1, netip.MustParseAddr("203.0.113.5")).Marshal(),
 		ie.NewCreatePDR(ie.NewPDRID(1), ie.NewPrecedence(100), ie.NewPDI(ie.NewSourceInterface(0), ie.NewFTEIDChoose()), ie.NewFARID(1)).Marshal(),
 		ie.NewNetworkInstance("internet").Marshal(),
@@ -579,6 +668,10 @@ func FuzzParseIEs(f *testing.F) {
 		ie.NewMBR(ie.BitRate{UL: 1000, DL: 2000}).Marshal(),
 		ie.NewGBR(ie.BitRate{UL: 64, DL: 32}).Marshal(),
 		ie.NewTransportLevelMarking(46).Marshal(),
+		// Stage F Phase 14:
+		ie.NewHeaderEnrichment(ie.HeaderTypeHTTP, "X-WAP-Network-Client-MSISDN", "15551234567").Marshal(),
+		ie.NewHeaderEnrichment(ie.HeaderTypeHTTP, "", "").Marshal(),
+		{0x00, 0x62, 0x00, 0x02, 0x00, 0x08}, // Header Enrichment: NameLen=8 but no name/value bytes follow (truncated)
 		ie.NewCreateQER(ie.NewQERID(1), ie.NewGateStatus(ie.GateStatus{UL: ie.GateOpen, DL: ie.GateOpen}), ie.NewMBR(ie.BitRate{UL: 1000, DL: 2000})).Marshal(),
 		ie.NewSDFFilter(ie.SDFFilter{Protocol: 17, RemotePort: 5060}).Marshal(),
 		// URR (Stage C Phase 10):

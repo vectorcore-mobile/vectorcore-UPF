@@ -59,15 +59,28 @@ func (c *Compiler) RemoveSession(sess *pfcpserver.Session) error {
 // the uplink-anti-spoof-IP cross-PDR lookup) is unit-testable without a
 // loaded XDPDataplane.
 type ulOp struct {
-	teid      uint32
+	teid uint32
+	// ueIP/ueIPv6 (Stage E Phase 13b) are the anti-spoof addresses bound
+	// to this uplink TEID — a dual-stack (IPv4v6) bearer has both valid
+	// simultaneously, since one TEID can carry either family's inner
+	// traffic (see sessionUEIPs). Either may be the zero Addr if the
+	// session has no address of that family.
 	ueIP      netip.Addr
+	ueIPv6    netip.Addr
 	action    uint8
 	counterID uint32
 	qer       QER
 }
 
 type dlOp struct {
-	ueIP             netip.Addr
+	ueIP netip.Addr
+	// isV6 (Stage E Phase 13b) selects which BPF map/Install function
+	// this op targets — ueIP holds either the IPv4 or the IPv6 address,
+	// never both; a dual-stack PDR compiles to two separate dlOps (see
+	// planSession), matching the two independent BPF maps
+	// (upf_dl_map/upf_dl6_map) this project uses rather than a variable-
+	// length key.
+	isV6             bool
 	filter           DLFilter
 	sgwTEID          uint32
 	sgwIP            netip.Addr
@@ -89,21 +102,26 @@ type sessionPlan struct {
 	skipped []uint16
 }
 
-// sessionUEIP finds the UE IP bound to this session — present on the
-// downlink PDR's UE IP Address match, per the Phase 3 provisioner's PDR 2.
-// Used to populate the uplink rule's anti-spoofing check, since the
-// uplink PDR itself (PDR 1, Source Interface=Access) carries no UE IP in
-// its own PFCP representation — this reads information already present in
-// the authoritative session state (a different PDR in the same session),
-// it does not add a new PFCP-level concept (see
+// sessionUEIPs finds the UE IPv4/IPv6 addresses bound to this session —
+// present on the downlink PDR's UE IP Address match, per the Phase 3
+// provisioner's PDR 2 (Stage E Phase 13b: that same PDR now carries both
+// families for a dual-stack session, see pfcpserver.PDR.UEIP/UEIPv6's own
+// doc comments). Used to populate the uplink rule's anti-spoofing check,
+// since the uplink PDR itself (PDR 1, Source Interface=Access) carries no
+// UE IP in its own PFCP representation — this reads information already
+// present in the authoritative session state (a different PDR in the
+// same session), it does not add a new PFCP-level concept (see
 // docs/compliance/phase4-xdp-ebpf-dataplane.md).
-func sessionUEIP(sess *pfcpserver.Session) netip.Addr {
+func sessionUEIPs(sess *pfcpserver.Session) (v4, v6 netip.Addr) {
 	for _, pdr := range sess.PDRs {
 		if pdr.UEIP.IsValid() {
-			return pdr.UEIP
+			v4 = pdr.UEIP
+		}
+		if pdr.UEIPv6.IsValid() {
+			v6 = pdr.UEIPv6
 		}
 	}
-	return netip.Addr{}
+	return v4, v6
 }
 
 // ruleCounterID derives a stable, globally-unique-enough counter ID for a
@@ -180,6 +198,25 @@ func qerFor(sess *pfcpserver.Session, pdr *pfcpserver.PDR) QER {
 	return out
 }
 
+// sessionHasHeaderEnrichment reports whether any of sess's FARs carries
+// Header Enrichment content. Header Enrichment is UL-only per TS 29.244
+// §5.2.3/§8.2.67 — the SMF only ever attaches it to a session's uplink
+// FAR — but Stage F Phase 14c also needs the session's *downlink* rule to
+// compile to ActionEnrich, so the origin's responses on the same TCP
+// connection can be diverted to the same proxy for ACK-number adjustment
+// (see internal/upf/enrichrunner's Runner.handleDownlink). This is a
+// derived consequence of the session's own PFCP-provisioned uplink FAR
+// content, computed fresh from sess.FARs on every compile — never an
+// independently invented or separately-stored signal (rule C21).
+func sessionHasHeaderEnrichment(sess *pfcpserver.Session) bool {
+	for _, far := range sess.FARs {
+		if far.HasHeaderEnrichment {
+			return true
+		}
+	}
+	return false
+}
+
 // planSession is the pure compilation step: PFCP session state in, the set
 // of BPF operations out. No BPF map I/O.
 func planSession(sess *pfcpserver.Session, localGTPUIP netip.Addr) sessionPlan {
@@ -187,7 +224,8 @@ func planSession(sess *pfcpserver.Session, localGTPUIP netip.Addr) sessionPlan {
 	if sess == nil {
 		return plan
 	}
-	ueIP := sessionUEIP(sess)
+	ueIP, ueIPv6 := sessionUEIPs(sess)
+	enrichSession := sessionHasHeaderEnrichment(sess)
 
 	for _, pdr := range sess.PDRs {
 		far := sess.FARs[pdr.FARID]
@@ -203,10 +241,24 @@ func planSession(sess *pfcpserver.Session, localGTPUIP netip.Addr) sessionPlan {
 					qer.DSCPEnabled = true
 					qer.DSCPValue = far.DSCP
 				}
+				// Stage F Phase 14: an uplink FAR carrying Header Enrichment
+				// content (TS 29.244 §5.2.3/§8.2.67) compiles to
+				// ActionEnrich instead of ActionForward — the XDP program
+				// then only diverts this rule's TCP dest-port-80 traffic to
+				// the enrichment proxy, everything else on the rule still
+				// forwards normally (see ebpf/xdp_upf_gtpu.c's ACTION_ENRICH
+				// comment). Never overrides ActionDrop — a FAR with
+				// Apply Action DROP stays dropped regardless of any Header
+				// Enrichment content (rule C21: PFCP's Apply Action is
+				// authoritative, this is a compiled refinement of FORW
+				// only, never a way to un-drop a rule).
+				if far.HasHeaderEnrichment && action == ActionForward {
+					action = ActionEnrich
+				}
 			}
-			plan.ul = append(plan.ul, ulOp{teid: pdr.LocalTEID, ueIP: ueIP, action: action, counterID: counterID, qer: qer})
+			plan.ul = append(plan.ul, ulOp{teid: pdr.LocalTEID, ueIP: ueIP, ueIPv6: ueIPv6, action: action, counterID: counterID, qer: qer})
 
-		case pdr.SourceInterface == pfcpie.InterfaceCore && pdr.UEIP.IsValid():
+		case pdr.SourceInterface == pfcpie.InterfaceCore && (pdr.UEIP.IsValid() || pdr.UEIPv6.IsValid()):
 			action := ActionDrop
 			var sgwTEID uint32
 			var sgwIP netip.Addr
@@ -245,11 +297,40 @@ func planSession(sess *pfcpserver.Session, localGTPUIP netip.Addr) sessionPlan {
 				// projection.
 				filter = DLFilter{HasFilter: true, Protocol: pdr.SDFFilter.Protocol, RemotePort: pdr.SDFFilter.RemotePort}
 			}
-			plan.dl = append(plan.dl, dlOp{
-				ueIP: pdr.UEIP, filter: filter, sgwTEID: sgwTEID, sgwIP: sgwIP, localIP: localGTPUIP,
-				action: action, counterID: counterID, qer: qer,
-				innerDSCPEnabled: innerDSCPEnabled, innerDSCPValue: innerDSCPValue,
-			})
+			// Stage E Phase 13b: a dual-stack (IPv4v6) PDR carries both
+			// UEIP and UEIPv6 on the same PFCP PDR (one PDI, one UE IP
+			// Address IE per TS 29.244 §8.2.62's dual-stack variant —
+			// see internal/pfcp/ie), but the BPF dataplane keeps two
+			// independent maps (upf_dl_map/upf_dl6_map), so this compiles
+			// to up to two dlOps sharing every other field (same FAR/
+			// QER/counter — see ruleCounterID, one counter per PDR
+			// regardless of how many address families it compiles to).
+			if pdr.UEIP.IsValid() {
+				// Stage F Phase 14c: the IPv4 downlink rule for an
+				// enrichment-enabled session also compiles to ActionEnrich
+				// (never overriding an explicit DROP, same rule as the
+				// uplink side above) — ebpf/xdp_upf_gtpu.c's downlink
+				// enrichment redirect is IPv4-inner-only this phase,
+				// matching Phase 14/14b's own stated IPv4/HTTP-only scope,
+				// so this override is deliberately not applied to the
+				// IPv6 dlOp below.
+				v4Action := action
+				if enrichSession && v4Action == ActionForward {
+					v4Action = ActionEnrich
+				}
+				plan.dl = append(plan.dl, dlOp{
+					ueIP: pdr.UEIP, isV6: false, filter: filter, sgwTEID: sgwTEID, sgwIP: sgwIP, localIP: localGTPUIP,
+					action: v4Action, counterID: counterID, qer: qer,
+					innerDSCPEnabled: innerDSCPEnabled, innerDSCPValue: innerDSCPValue,
+				})
+			}
+			if pdr.UEIPv6.IsValid() {
+				plan.dl = append(plan.dl, dlOp{
+					ueIP: pdr.UEIPv6, isV6: true, filter: filter, sgwTEID: sgwTEID, sgwIP: sgwIP, localIP: localGTPUIP,
+					action: action, counterID: counterID, qer: qer,
+					innerDSCPEnabled: innerDSCPEnabled, innerDSCPValue: innerDSCPValue,
+				})
+			}
 
 		default:
 			plan.skipped = append(plan.skipped, pdr.ID)
@@ -276,7 +357,7 @@ func (c *Compiler) apply(plan sessionPlan) error {
 			continue
 		}
 		record(c.dp.InitStats(op.counterID))
-		record(c.dp.InstallULRule(op.teid, op.ueIP, op.action, op.counterID, op.qer))
+		record(c.dp.InstallULRule(op.teid, op.ueIP, op.ueIPv6, op.action, op.counterID, op.qer))
 	}
 	for _, op := range plan.dl {
 		// op.filter is the zero DLFilter{} (wildcard) for a PDR with no SDF
@@ -287,13 +368,23 @@ func (c *Compiler) apply(plan sessionPlan) error {
 		// (ebpf/xdp_upf_gtpu.c) were already in place from Stage B Phase 8;
 		// this fix-up is what actually populates a non-wildcard filter
 		// (docs/compliance/phase8b-downlink-sdf-classification.md).
+		// Stage E Phase 13b: op.isV6 selects the IPv4 or IPv6 downlink
+		// map/Install-Remove pair — see dlOp.isV6's doc comment.
 		if plan.remove {
-			record(c.dp.RemoveDLRule(op.ueIP, op.filter))
+			if op.isV6 {
+				record(c.dp.RemoveDL6Rule(op.ueIP, op.filter))
+			} else {
+				record(c.dp.RemoveDLRule(op.ueIP, op.filter))
+			}
 			record(c.dp.RemoveStats(op.counterID))
 			continue
 		}
 		record(c.dp.InitStats(op.counterID))
-		record(c.dp.InstallDLRule(op.ueIP, op.filter, op.sgwTEID, op.sgwIP, op.localIP, op.action, op.counterID, op.qer, op.innerDSCPEnabled, op.innerDSCPValue))
+		if op.isV6 {
+			record(c.dp.InstallDL6Rule(op.ueIP, op.filter, op.sgwTEID, op.sgwIP, op.localIP, op.action, op.counterID, op.qer, op.innerDSCPEnabled, op.innerDSCPValue))
+		} else {
+			record(c.dp.InstallDLRule(op.ueIP, op.filter, op.sgwTEID, op.sgwIP, op.localIP, op.action, op.counterID, op.qer, op.innerDSCPEnabled, op.innerDSCPValue))
+		}
 	}
 	if firstErr != nil {
 		return fmt.Errorf("bpf: compiler: %w", firstErr)

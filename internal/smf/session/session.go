@@ -87,10 +87,13 @@ type Session struct {
 	// construction, never mutated.
 	AccessType AccessType
 
-	// PDNType is always ie.PDNTypeIPv4 in this phase — non-IPv4 requests
-	// are rejected before a Session is ever created.
+	// PDNType is ie.PDNTypeIPv4/IPv6/IPv4v6 (Stage E Phase 13) — Non-IP is
+	// still rejected before a Session is ever created.
 	PDNType uint8
 	UEIP    netip.Addr
+	// UEIPv6 (Stage E Phase 13) is this session's allocated /64 prefix
+	// address, valid when PDNType is IPv6 or IPv4v6.
+	UEIPv6 netip.Addr
 
 	DefaultEBI uint8
 	BearerQoS  BearerQoS

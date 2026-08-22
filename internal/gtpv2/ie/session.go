@@ -171,14 +171,54 @@ func NewFTEID(instance, ifType uint8, teid uint32, v4 netip.Addr) *IE {
 	return &IE{Type: TypeFTEID, Instance: instance, Value: v}
 }
 
+// ipv6PrefixLengthFixed64 is TS 29.274 Rel-15 §8.14's own NOTE on Figure
+// 8.14-1: "The Prefix Length within PAA IE has a fixed value of /64." This
+// project never allocates any other prefix length (Stage E, Phase 13) —
+// see internal/smf/ippool.Pool6.
+const ipv6PrefixLengthFixed64 = 64
+
 // NewPAA creates a PAA IE for IPv4 per TS 29.274 Rel-15 §8.14 Figure
-// 8.14-1 / Table 8.14-1.
+// 8.14-1 / Table 8.14-1. Kept for IPv4-only callers; see NewPAAIPv6/
+// NewPAAIPv4v6 for the other two PDN types this project now supports
+// (Stage E Phase 13).
 func NewPAA(pdnType uint8, v4 netip.Addr) *IE {
 	v := []byte{pdnType & 0x07}
 	if pdnType == PDNTypeIPv4 && v4.IsValid() {
 		ip4 := v4.As4()
 		v = append(v, ip4[:]...)
 	}
+	return &IE{Type: TypePAA, Value: v}
+}
+
+// NewPAAIPv6 creates a PAA IE for PDN type IPv6, per Table 8.14-1's own
+// quoted text: "If PDN type value indicates IPv6, octet 6 contains the
+// IPv6 Prefix Length. Octets 7 through 22 contain an IPv6 Prefix and
+// Interface Identifier." prefix must be exactly a /64 (this project never
+// allocates any other length — see ipv6PrefixLengthFixed64); the low 64
+// bits (Interface Identifier) are zero-filled here, since at Create
+// Session time the UE has not yet chosen one via SLAAC — the UP function
+// is told (per §8.2.62's own note, reused for PFCP) to use only the
+// prefix part.
+func NewPAAIPv6(prefix netip.Prefix) *IE {
+	v := []byte{PDNTypeIPv6, ipv6PrefixLengthFixed64}
+	addr16 := prefix.Addr().As16()
+	v = append(v, addr16[:]...)
+	return &IE{Type: TypePAA, Value: v}
+}
+
+// NewPAAIPv4v6 creates a PAA IE for PDN type IPv4v6, per Table 8.14-1's
+// own quoted text: "If PDN type value indicates IPv4v6, octet 6 contains
+// the IPv6 Prefix Length. Octets 7 through 22 contain an IPv6 Prefix and
+// Interface Identifier... Octets 23 through 26 contain an IPv4 address" —
+// IPv6 first, then IPv4 (the reverse field order from PFCP's UE IP
+// Address IE, TS 29.244 §8.2.62 — verified independently, not assumed
+// symmetric).
+func NewPAAIPv4v6(v6Prefix netip.Prefix, v4 netip.Addr) *IE {
+	v := []byte{PDNTypeIPv4v6, ipv6PrefixLengthFixed64}
+	addr16 := v6Prefix.Addr().As16()
+	v = append(v, addr16[:]...)
+	ip4 := v4.As4()
+	v = append(v, ip4[:]...)
 	return &IE{Type: TypePAA, Value: v}
 }
 
@@ -353,10 +393,15 @@ func (i *IE) FTEIDValue() (FTEID, error) {
 	return f, nil
 }
 
-// PAA decodes the PAA IE.
+// PAA decodes the PAA IE. IPv6 (when present) is the full 16-byte
+// prefix+IID field Table 8.14-1 carries — this project always sets the
+// IID to zero and the prefix length to /64 on encode (see NewPAAIPv6/
+// NewPAAIPv4v6), but a peer's own encoding is decoded verbatim.
 type PAA struct {
-	PDNType uint8
-	IPv4    netip.Addr
+	PDNType        uint8
+	IPv4           netip.Addr
+	IPv6           netip.Addr // full prefix+IID field; only the prefix part is meaningful per §8.2.62's UE IP Address note, reused here
+	IPv6PrefixBits uint8
 }
 
 func (i *IE) PAAValue() (PAA, error) {
@@ -367,11 +412,30 @@ func (i *IE) PAAValue() (PAA, error) {
 		return PAA{}, fmt.Errorf("PAA IE too short")
 	}
 	p := PAA{PDNType: i.Value[0] & 0x07}
-	if p.PDNType == PDNTypeIPv4 {
+	switch p.PDNType {
+	case PDNTypeIPv4:
 		if len(i.Value) < 5 {
 			return PAA{}, fmt.Errorf("PAA IE with IPv4 PDN type too short: %d value bytes (need 5)", len(i.Value))
 		}
 		p.IPv4 = netip.AddrFrom4([4]byte(i.Value[1:5]))
+	case PDNTypeIPv6:
+		// Table 8.14-1: octet 6 = IPv6 Prefix Length, octets 7-22 = IPv6
+		// Prefix and Interface Identifier (16 bytes) — value[1] then
+		// value[2:18].
+		if len(i.Value) < 18 {
+			return PAA{}, fmt.Errorf("PAA IE with IPv6 PDN type too short: %d value bytes (need 18)", len(i.Value))
+		}
+		p.IPv6PrefixBits = i.Value[1]
+		p.IPv6 = netip.AddrFrom16([16]byte(i.Value[2:18]))
+	case PDNTypeIPv4v6:
+		// Table 8.14-1: octet 6 = IPv6 Prefix Length, octets 7-22 = IPv6
+		// Prefix+IID, octets 23-26 = IPv4 address — IPv6 before IPv4.
+		if len(i.Value) < 22 {
+			return PAA{}, fmt.Errorf("PAA IE with IPv4v6 PDN type too short: %d value bytes (need 22)", len(i.Value))
+		}
+		p.IPv6PrefixBits = i.Value[1]
+		p.IPv6 = netip.AddrFrom16([16]byte(i.Value[2:18]))
+		p.IPv4 = netip.AddrFrom4([4]byte(i.Value[18:22]))
 	}
 	return p, nil
 }

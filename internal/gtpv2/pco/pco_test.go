@@ -221,6 +221,44 @@ func TestMarshal_PCSCFResponseGoldenVector(t *testing.T) {
 // spec-stated 3-instance practical ceiling on the MS receiving side (this
 // package itself has no such cap — internal/config/smf enforces it at
 // config-validation time, matching where DNS's own local cap lives).
+// TestMarshal_PCSCFIPv6ResponseGoldenVector and TestMarshal_DNSIPv6ResponseGoldenVector
+// (Stage E Phase 13) mirror the IPv4 golden vectors above, hand-derived
+// from TS 24.008 §10.5.6.3.1's IPv6 container content rule (128-bit
+// address, container IDs 0x0001/0x0003).
+func TestMarshal_PCSCFIPv6ResponseGoldenVector(t *testing.T) {
+	addr := [16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01}
+	c := &Container{ConfigProtocol: ConfigProtocolPPP, Entries: []Entry{NewPCSCFIPv6(addr)}}
+	got := c.Marshal()
+	want := append([]byte{0x00, 0x00, 0x01, 0x10}, addr[:]...) // id=0x0001, len=16(0x10)
+	if !bytes.Equal(got, want) {
+		t.Errorf("Marshal() = % X, want % X", got, want)
+	}
+	back, err := Parse(got)
+	if err != nil {
+		t.Fatalf("Parse(Marshal()): %v", err)
+	}
+	if len(back.Entries) != 1 || back.Entries[0].ID != IDPCSCFIPv6 {
+		t.Errorf("round-trip mismatch: %+v", back)
+	}
+}
+
+func TestMarshal_DNSIPv6ResponseGoldenVector(t *testing.T) {
+	addr := [16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x53}
+	c := &Container{ConfigProtocol: ConfigProtocolPPP, Entries: []Entry{NewDNSServerIPv6(addr)}}
+	got := c.Marshal()
+	want := append([]byte{0x00, 0x00, 0x03, 0x10}, addr[:]...) // id=0x0003, len=16(0x10)
+	if !bytes.Equal(got, want) {
+		t.Errorf("Marshal() = % X, want % X", got, want)
+	}
+	back, err := Parse(got)
+	if err != nil {
+		t.Fatalf("Parse(Marshal()): %v", err)
+	}
+	if len(back.Entries) != 1 || back.Entries[0].ID != IDDNSServerIPv6 {
+		t.Errorf("round-trip mismatch: %+v", back)
+	}
+}
+
 func TestMultiplePCSCFAddresses(t *testing.T) {
 	c := &Container{Entries: []Entry{
 		NewPCSCFIPv4([4]byte{192, 0, 2, 10}),
@@ -256,6 +294,11 @@ func FuzzParse(f *testing.F) {
 	f.Add([]byte{0x00, 0xFF, 0xFF, 0xFF}) // huge declared length, few bytes remain
 	f.Add([]byte{0x00, 0x00, 0x0C, 0x00})
 	f.Add([]byte{0x00, 0x00, 0x0C, 0x04, 0xC0, 0x00, 0x02, 0x0A})
+	// Stage E Phase 13: IPv6 containers (0x0001 P-CSCF, 0x0003 DNS), a
+	// 16-byte address and a truncated one.
+	f.Add(append([]byte{0x00, 0x00, 0x01, 0x10}, make([]byte, 16)...))
+	f.Add(append([]byte{0x00, 0x00, 0x03, 0x10}, make([]byte, 16)...))
+	f.Add([]byte{0x00, 0x00, 0x01, 0x10, 0x20, 0x01})
 	f.Fuzz(func(t *testing.T, raw []byte) {
 		c, err := Parse(raw)
 		if err != nil {

@@ -98,11 +98,37 @@ const (
 	// with an explicit spec-stated 3-instance practical ceiling (DNS's
 	// own text states no such ceiling).
 	//
-	// P-CSCF IPv6 Address (0x0001) is not implemented — this project has
-	// no IPv6/IPv4v6 PDN type support (Stage E, not yet built), so there
-	// is no PDN context an IPv6 P-CSCF address could ever be offered in.
 	IDPCSCFIPv4Request ContainerID = 0x000C
 	IDPCSCFIPv4        ContainerID = 0x000C
+
+	// IDPCSCFIPv6Request / IDPCSCFIPv6 = 0x0001 (Stage E Phase 13 — closes
+	// the DEFERRED finding above from when this project had no IPv6 PDN
+	// support at all). TS 24.008 §10.5.6.3.1, extracted via `strings
+	// docs/specs/24008-f90.doc` (same antiword-fails-on-this-table
+	// deviation as the rest of this package's constants):
+	//   MS to network: "0001H (P-CSCF IPv6 Address Request);"
+	//   Network to MS: "0001H (P-CSCF IPv6 Address);"
+	// Content rule, quoted: "the container identifier contents field
+	// contains one IPv6 address corresponding to a P-CSCF address...
+	// encoded as a 128-bit address... When there is a need to include
+	// more than one P-CSCF IPv6 address, then more logical units...are
+	// used. If more than 3 instances...are received by the MS then the MS
+	// may ignore all but the first 3 instances" — same 3-instance ceiling
+	// as the IPv4 variant, same multiple-entries-same-ID shape.
+	IDPCSCFIPv6Request ContainerID = 0x0001
+	IDPCSCFIPv6        ContainerID = 0x0001
+
+	// IDDNSServerIPv6Request / IDDNSServerIPv6 = 0x0003 (Stage E Phase
+	// 13). TS 24.008 §10.5.6.3.1, `strings` extraction:
+	//   MS to network: "0003H (DNS Server IPv6 Address Request);"
+	//   Network to MS: "0003H (DNS Server IPv6 Address);"
+	// Content rule, quoted: "the container identifier contents field
+	// contains one IPv6 DNS server address... encoded as a 128-bit
+	// address... When there is a need to include more than one DNS Server
+	// IPv6 address, then more logical units...are used" — no stated
+	// instance ceiling, same as the IPv4 DNS variant.
+	IDDNSServerIPv6Request ContainerID = 0x0003
+	IDDNSServerIPv6        ContainerID = 0x0003
 )
 
 // ConfigProtocolPPP = 0 per TS 24.008 Table 10.5.154/3GPP TS 24.008,
@@ -253,4 +279,18 @@ func NewDNSServerIPv4(addr [4]byte) Entry {
 // NewDNSServerIPv4.
 func NewPCSCFIPv4(addr [4]byte) Entry {
 	return Entry{ID: IDPCSCFIPv4, Contents: addr[:]}
+}
+
+// NewPCSCFIPv6 builds a Container entry for IDPCSCFIPv6 (Stage E Phase
+// 13) per TS 24.008 §10.5.6.3.1's quoted content rule — a 128-bit IPv6
+// address, one entry per address, up to 3 instances offered.
+func NewPCSCFIPv6(addr [16]byte) Entry {
+	return Entry{ID: IDPCSCFIPv6, Contents: addr[:]}
+}
+
+// NewDNSServerIPv6 builds a Container entry for IDDNSServerIPv6 (Stage E
+// Phase 13) per TS 24.008 §10.5.6.3.1's quoted content rule — a 128-bit
+// IPv6 address, one entry per address.
+func NewDNSServerIPv6(addr [16]byte) Entry {
+	return Entry{ID: IDDNSServerIPv6, Contents: addr[:]}
 }

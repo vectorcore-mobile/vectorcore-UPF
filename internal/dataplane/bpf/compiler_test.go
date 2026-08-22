@@ -24,6 +24,130 @@ func testSession() *pfcpserver.Session {
 	}
 }
 
+// testDualStackSession (Stage E Phase 13b) is testSession's dual-stack
+// analogue: the downlink PDR carries both UEIP and UEIPv6 on the same
+// PDR, matching how internal/upf/pfcpserver parses a dual-stack UE IP
+// Address IE (TS 29.244 §8.2.62) — see that struct's own doc comment.
+func testDualStackSession() *pfcpserver.Session {
+	sess := testSession()
+	sess.PDRs[2].UEIPv6 = netip.MustParseAddr("2001:db8:45::2")
+	return sess
+}
+
+// testPureV6Session is a session with no IPv4 UE address at all — the
+// PDN Type IPv6 case (as opposed to IPv4v6 dual-stack).
+func testPureV6Session() *pfcpserver.Session {
+	sess := testSession()
+	sess.PDRs[2].UEIP = netip.Addr{}
+	sess.PDRs[2].UEIPv6 = netip.MustParseAddr("2001:db8:45::2")
+	return sess
+}
+
+// TestPlanSession_DualStackUplinkCarriesBothAddresses (Stage E Phase 13b)
+// proves the anti-spoof value for a dual-stack bearer's single uplink
+// TEID carries both possible inner-packet addresses — see
+// ulOp.ueIP/ueIPv6's doc comment for why one TEID needs both.
+func TestPlanSession_DualStackUplinkCarriesBothAddresses(t *testing.T) {
+	sess := testDualStackSession()
+	plan := planSession(sess, netip.MustParseAddr("192.0.2.1"))
+
+	if len(plan.ul) != 1 {
+		t.Fatalf("ul ops: got %d, want 1", len(plan.ul))
+	}
+	op := plan.ul[0]
+	wantV4 := netip.MustParseAddr("10.45.0.2")
+	wantV6 := netip.MustParseAddr("2001:db8:45::2")
+	if op.ueIP != wantV4 {
+		t.Errorf("ueIP: got %s, want %s", op.ueIP, wantV4)
+	}
+	if op.ueIPv6 != wantV6 {
+		t.Errorf("ueIPv6: got %s, want %s", op.ueIPv6, wantV6)
+	}
+}
+
+// TestPlanSession_DualStackDownlinkCompilesTwoOps proves one dual-stack
+// PDR compiles to two independent dlOps (one v4, one v6 — see dlOp.isV6's
+// doc comment), sharing the same FAR-derived fields and counter.
+func TestPlanSession_DualStackDownlinkCompilesTwoOps(t *testing.T) {
+	sess := testDualStackSession()
+	plan := planSession(sess, netip.MustParseAddr("192.0.2.1"))
+
+	if len(plan.dl) != 2 {
+		t.Fatalf("dl ops: got %d, want 2", len(plan.dl))
+	}
+	var v4, v6 *dlOp
+	for i := range plan.dl {
+		if plan.dl[i].isV6 {
+			v6 = &plan.dl[i]
+		} else {
+			v4 = &plan.dl[i]
+		}
+	}
+	if v4 == nil || v6 == nil {
+		t.Fatalf("expected one v4 and one v6 dlOp, got %+v", plan.dl)
+	}
+	wantV4 := netip.MustParseAddr("10.45.0.2")
+	wantV6 := netip.MustParseAddr("2001:db8:45::2")
+	if v4.ueIP != wantV4 {
+		t.Errorf("v4 dlOp.ueIP: got %s, want %s", v4.ueIP, wantV4)
+	}
+	if v6.ueIP != wantV6 {
+		t.Errorf("v6 dlOp.ueIP: got %s, want %s", v6.ueIP, wantV6)
+	}
+	if v4.counterID != v6.counterID {
+		t.Errorf("v4/v6 dlOps for the same PDR should share one counter: got %d and %d", v4.counterID, v6.counterID)
+	}
+	if v4.sgwTEID != 0xCAFEBABE || v6.sgwTEID != 0xCAFEBABE {
+		t.Errorf("both dlOps should carry the shared FAR's sgwTEID: v4=%#x v6=%#x", v4.sgwTEID, v6.sgwTEID)
+	}
+}
+
+// TestPlanSession_PureIPv6DownlinkNotSkipped (Stage E Phase 13b) is a
+// regression test for a real bug found while implementing this phase:
+// the downlink case condition originally required pdr.UEIP.IsValid()
+// alone, so a pure-IPv6 PDR (UEIP invalid, only UEIPv6 valid) fell
+// through to the default/skipped branch instead of compiling to a
+// downlink op at all.
+func TestPlanSession_PureIPv6DownlinkNotSkipped(t *testing.T) {
+	sess := testPureV6Session()
+	plan := planSession(sess, netip.MustParseAddr("192.0.2.1"))
+
+	if len(plan.skipped) != 0 {
+		t.Fatalf("skipped PDRs: got %v, want none (pure-IPv6 PDR must not be skipped)", plan.skipped)
+	}
+	if len(plan.dl) != 1 {
+		t.Fatalf("dl ops: got %d, want 1", len(plan.dl))
+	}
+	if !plan.dl[0].isV6 {
+		t.Errorf("dl op isV6: got false, want true")
+	}
+	wantV6 := netip.MustParseAddr("2001:db8:45::2")
+	if plan.dl[0].ueIP != wantV6 {
+		t.Errorf("dl op ueIP: got %s, want %s", plan.dl[0].ueIP, wantV6)
+	}
+}
+
+// TestPlanSession_PureIPv6UplinkHasNoIPv4AntiSpoof proves a pure-IPv6
+// session's uplink anti-spoof value carries no IPv4 address at all (the
+// zero/invalid netip.Addr) — InstallULRule's HasIp4 gate (loader.go) is
+// what turns this into "reject any IPv4 inner packet on this TEID" in
+// the BPF program (ebpf/xdp_upf_gtpu.c's has_ip4 check).
+func TestPlanSession_PureIPv6UplinkHasNoIPv4AntiSpoof(t *testing.T) {
+	sess := testPureV6Session()
+	plan := planSession(sess, netip.MustParseAddr("192.0.2.1"))
+
+	if len(plan.ul) != 1 {
+		t.Fatalf("ul ops: got %d, want 1", len(plan.ul))
+	}
+	if plan.ul[0].ueIP.IsValid() {
+		t.Errorf("ul op ueIP: got %s, want invalid (no IPv4 bound to this pure-IPv6 session)", plan.ul[0].ueIP)
+	}
+	wantV6 := netip.MustParseAddr("2001:db8:45::2")
+	if plan.ul[0].ueIPv6 != wantV6 {
+		t.Errorf("ul op ueIPv6: got %s, want %s", plan.ul[0].ueIPv6, wantV6)
+	}
+}
+
 func TestPlanSession_UplinkForward(t *testing.T) {
 	sess := testSession()
 	local := netip.MustParseAddr("192.0.2.1")
@@ -42,6 +166,116 @@ func TestPlanSession_UplinkForward(t *testing.T) {
 	wantUEIP := netip.MustParseAddr("10.45.0.2")
 	if op.ueIP != wantUEIP {
 		t.Errorf("ueIP (anti-spoof value, from the sibling downlink PDR): got %s, want %s", op.ueIP, wantUEIP)
+	}
+}
+
+// TestPlanSession_UplinkEnrichWhenFARHasHeaderEnrichment (Stage F Phase
+// 14) proves an uplink FAR carrying Header Enrichment content compiles to
+// ActionEnrich instead of ActionForward.
+func TestPlanSession_UplinkEnrichWhenFARHasHeaderEnrichment(t *testing.T) {
+	sess := testSession()
+	sess.FARs[1].HasHeaderEnrichment = true
+	sess.FARs[1].HeaderEnrichment = pfcpie.HeaderEnrichment{HeaderType: pfcpie.HeaderTypeHTTP, Name: "X-MSISDN", Value: "15551234567"}
+	plan := planSession(sess, netip.MustParseAddr("192.0.2.1"))
+
+	if len(plan.ul) != 1 {
+		t.Fatalf("ul ops: got %d, want 1", len(plan.ul))
+	}
+	if plan.ul[0].action != ActionEnrich {
+		t.Errorf("action: got %d, want ActionEnrich(%d)", plan.ul[0].action, ActionEnrich)
+	}
+}
+
+// TestPlanSession_HeaderEnrichmentNeverOverridesDrop proves rule C21 (PFCP
+// Apply Action is authoritative): a DROP FAR with Header Enrichment
+// content (should never happen from this project's own SMF, but a
+// defensive fail-safe against a malformed/unexpected PFCP peer) must stay
+// ActionDrop, never get "upgraded" to ActionEnrich.
+func TestPlanSession_HeaderEnrichmentNeverOverridesDrop(t *testing.T) {
+	sess := testSession()
+	sess.FARs[1].ApplyAction = pfcpie.ApplyActionDROP
+	sess.FARs[1].HasHeaderEnrichment = true
+	sess.FARs[1].HeaderEnrichment = pfcpie.HeaderEnrichment{HeaderType: pfcpie.HeaderTypeHTTP, Name: "X-MSISDN", Value: "15551234567"}
+	plan := planSession(sess, netip.MustParseAddr("192.0.2.1"))
+
+	if len(plan.ul) != 1 {
+		t.Fatalf("ul ops: got %d, want 1", len(plan.ul))
+	}
+	if plan.ul[0].action != ActionDrop {
+		t.Errorf("action: got %d, want ActionDrop(%d) — Header Enrichment must never override an explicit DROP", plan.ul[0].action, ActionDrop)
+	}
+}
+
+// TestPlanSession_DownlinkEnrichWhenSessionHasHeaderEnrichment (Stage F
+// Phase 14c) proves the closed gap: a session whose uplink FAR carries
+// Header Enrichment content also compiles its IPv4 downlink rule to
+// ActionEnrich, so the origin's responses/ACKs on the same connection get
+// diverted to the same proxy — see sessionHasHeaderEnrichment's own doc
+// comment for why this is a derived, not independently invented, signal.
+func TestPlanSession_DownlinkEnrichWhenSessionHasHeaderEnrichment(t *testing.T) {
+	sess := testSession()
+	sess.FARs[1].HasHeaderEnrichment = true
+	sess.FARs[1].HeaderEnrichment = pfcpie.HeaderEnrichment{HeaderType: pfcpie.HeaderTypeHTTP, Name: "X-MSISDN", Value: "15551234567"}
+	plan := planSession(sess, netip.MustParseAddr("192.0.2.1"))
+
+	if len(plan.dl) != 1 {
+		t.Fatalf("dl ops: got %d, want 1", len(plan.dl))
+	}
+	if plan.dl[0].action != ActionEnrich {
+		t.Errorf("dl action: got %d, want ActionEnrich(%d)", plan.dl[0].action, ActionEnrich)
+	}
+}
+
+// TestPlanSession_DownlinkHeaderEnrichmentNeverOverridesDrop mirrors
+// TestPlanSession_HeaderEnrichmentNeverOverridesDrop for the downlink
+// side: the downlink FAR's own explicit DROP is never "upgraded" to
+// ActionEnrich just because the session is enrichment-enabled.
+func TestPlanSession_DownlinkHeaderEnrichmentNeverOverridesDrop(t *testing.T) {
+	sess := testSession()
+	sess.FARs[1].HasHeaderEnrichment = true
+	sess.FARs[1].HeaderEnrichment = pfcpie.HeaderEnrichment{HeaderType: pfcpie.HeaderTypeHTTP, Name: "X-MSISDN", Value: "15551234567"}
+	sess.FARs[2].ApplyAction = pfcpie.ApplyActionDROP
+	plan := planSession(sess, netip.MustParseAddr("192.0.2.1"))
+
+	if len(plan.dl) != 1 {
+		t.Fatalf("dl ops: got %d, want 1", len(plan.dl))
+	}
+	if plan.dl[0].action != ActionDrop {
+		t.Errorf("dl action: got %d, want ActionDrop(%d) — Header Enrichment must never override an explicit DROP", plan.dl[0].action, ActionDrop)
+	}
+}
+
+// TestPlanSession_DownlinkIPv6NeverGetsActionEnrich proves the explicit
+// v4-only scope of this phase's downlink enrichment redirect: a
+// dual-stack session's IPv6 dlOp always stays ActionForward, even when
+// the same session's IPv4 dlOp correctly compiles to ActionEnrich —
+// ebpf/xdp_upf_gtpu.c's downlink enrichment redirect only exists in the
+// IPv4 inner-packet branch this phase.
+func TestPlanSession_DownlinkIPv6NeverGetsActionEnrich(t *testing.T) {
+	sess := testDualStackSession()
+	sess.FARs[1].HasHeaderEnrichment = true
+	sess.FARs[1].HeaderEnrichment = pfcpie.HeaderEnrichment{HeaderType: pfcpie.HeaderTypeHTTP, Name: "X-MSISDN", Value: "15551234567"}
+	plan := planSession(sess, netip.MustParseAddr("192.0.2.1"))
+
+	if len(plan.dl) != 2 {
+		t.Fatalf("dl ops: got %d, want 2", len(plan.dl))
+	}
+	var v4, v6 *dlOp
+	for i := range plan.dl {
+		if plan.dl[i].isV6 {
+			v6 = &plan.dl[i]
+		} else {
+			v4 = &plan.dl[i]
+		}
+	}
+	if v4 == nil || v6 == nil {
+		t.Fatalf("expected one v4 and one v6 dlOp, got %+v", plan.dl)
+	}
+	if v4.action != ActionEnrich {
+		t.Errorf("v4 dl action: got %d, want ActionEnrich(%d)", v4.action, ActionEnrich)
+	}
+	if v6.action != ActionForward {
+		t.Errorf("v6 dl action: got %d, want ActionForward(%d) — IPv6 downlink enrichment redirect is out of scope this phase", v6.action, ActionForward)
 	}
 }
 

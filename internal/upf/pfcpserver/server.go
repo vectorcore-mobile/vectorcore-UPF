@@ -31,6 +31,7 @@ type PDR struct {
 	SourceInterface    uint8
 	LocalTEID          uint32     // non-zero if the PDI's F-TEID requested CHOOSE and this UPF allocated it (uplink PDR)
 	UEIP               netip.Addr // valid if the PDI matched by UE IP Address instead (downlink PDR)
+	UEIPv6             netip.Addr // Stage E Phase 13: the same PDR's IPv6 address, when the session is IPv6/IPv4v6
 	OuterHeaderRemoval bool
 	FARID              uint32
 	// QERID is this PDR's associated QER (Table 7.5.2.2-1's QER ID, C:
@@ -99,6 +100,18 @@ type FAR struct {
 	// IP packet.
 	HasTransportLevelMarking bool
 	DSCP                     uint8
+	// HasHeaderEnrichment/HeaderEnrichment (Stage F Phase 14, TS 29.244
+	// Rel-15 §5.2.3/§8.2.67) is the Forwarding Parameters' optional Header
+	// Enrichment content for uplink FARs — the SMF already resolved the
+	// operator-configured header name and the session's source attribute
+	// value (e.g. MSISDN, per internal/smf/policy's per-APN rule) before
+	// sending it; this UPF never looks up subscriber data itself (rule
+	// C2/C21 — the SMF is the APN/subscriber-data authority, PFCP state is
+	// authoritative). internal/dataplane/bpf.Compiler reads this to decide
+	// whether an uplink PDR's port-80 TCP traffic gets XDP_REDIRECTed to
+	// the enrichment proxy instead of the normal fast forwarding path.
+	HasHeaderEnrichment bool
+	HeaderEnrichment    ie.HeaderEnrichment
 }
 
 // Session is one PFCP session's full state, keyed by this UPF's own SEID
@@ -609,7 +622,7 @@ func (s *Server) handleAssociationSetup(conn *transport.Conn, addr *net.UDPAddr,
 
 	resp, err := message.MarshalAssociationSetupResponse(
 		req, ie.CauseRequestAccepted, ie.NewNodeIDIPv4(s.nodeIP), s.recoveryTS,
-		ie.NewUPFunctionFeatures(ie.UPFunctionFeaturesFTUP),
+		ie.NewUPFunctionFeatures(ie.UPFunctionFeaturesFTUP|ie.UPFunctionFeaturesHEEU),
 	)
 	if err != nil {
 		s.log.Error("PFCP: failed to marshal Association Setup Response", "error", err)
@@ -850,7 +863,8 @@ func (s *Server) buildPDRFromCreatePDR(cpdr *ie.IE) (*PDR, bool, *ie.IE, error) 
 		if err != nil {
 			return nil, teidAllocated, nil, fmt.Errorf("PDI UE IP Address: %w", err)
 		}
-		pdr.UEIP = addr
+		pdr.UEIP = addr.IPv4
+		pdr.UEIPv6 = addr.IPv6
 	}
 	if sdfIE := ie.Find(pdiChildren, ie.TypeSDFFilter); sdfIE != nil {
 		filter, err := sdfIE.SDFFilterValue()
@@ -921,6 +935,14 @@ func buildFARFromCreateFAR(cfar *ie.IE) (*FAR, error) {
 			}
 			far.HasTransportLevelMarking = true
 			far.DSCP = dscp
+		}
+		if heIE := ie.Find(fpChildren, ie.TypeHeaderEnrichment); heIE != nil {
+			he, err := heIE.HeaderEnrichmentValue()
+			if err != nil {
+				return nil, fmt.Errorf("Header Enrichment: %w", err)
+			}
+			far.HasHeaderEnrichment = true
+			far.HeaderEnrichment = he
 		}
 	}
 	return far, nil

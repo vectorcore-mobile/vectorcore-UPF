@@ -3,6 +3,7 @@ module vectorcore-upf
 go 1.26.2
 
 require (
+	github.com/asavie/xdp v0.3.3
 	github.com/cilium/ebpf v0.21.0
 	github.com/danielgtaylor/huma/v2 v2.38.0
 	github.com/fiorix/go-diameter/v4 v4.3.0

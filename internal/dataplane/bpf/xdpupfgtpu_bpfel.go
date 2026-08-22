@@ -14,11 +14,20 @@ import (
 )
 
 type XdpUpfGtpuUpfConfig struct {
-	_               structs.HostLayout
-	UnknownTeidDrop uint8
-	DscpEnabled     uint8
-	DscpValue       uint8
-	Pad             uint8
+	_                     structs.HostLayout
+	UnknownTeidDrop       uint8
+	DscpEnabled           uint8
+	DscpValue             uint8
+	Pad                   uint8
+	EnrichLoopbackIfindex uint32
+}
+
+type XdpUpfGtpuUpfDl6Key struct {
+	_          structs.HostLayout
+	UeIp6      [16]uint8
+	RemotePort uint16
+	Protocol   uint8
+	Pad        uint8
 }
 
 type XdpUpfGtpuUpfDlKey struct {
@@ -68,8 +77,11 @@ type XdpUpfGtpuUpfUlKey struct {
 type XdpUpfGtpuUpfUlValue struct {
 	_         structs.HostLayout
 	Action    uint8
-	Pad       [3]uint8
+	HasIp4    uint8
+	HasIp6    uint8
+	Pad       uint8
 	UeIp      uint32
+	UeIp6     [16]uint8
 	CounterId uint32
 	_         [4]byte
 	Qer       struct {
@@ -133,10 +145,12 @@ type XdpUpfGtpuProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type XdpUpfGtpuMapSpecs struct {
-	UpfConfigMap *ebpf.MapSpec `ebpf:"upf_config_map"`
-	UpfDlMap     *ebpf.MapSpec `ebpf:"upf_dl_map"`
-	UpfRuleStats *ebpf.MapSpec `ebpf:"upf_rule_stats"`
-	UpfUlMap     *ebpf.MapSpec `ebpf:"upf_ul_map"`
+	UpfConfigMap     *ebpf.MapSpec `ebpf:"upf_config_map"`
+	UpfDl6Map        *ebpf.MapSpec `ebpf:"upf_dl6_map"`
+	UpfDlMap         *ebpf.MapSpec `ebpf:"upf_dl_map"`
+	UpfEnrichXsksMap *ebpf.MapSpec `ebpf:"upf_enrich_xsks_map"`
+	UpfRuleStats     *ebpf.MapSpec `ebpf:"upf_rule_stats"`
+	UpfUlMap         *ebpf.MapSpec `ebpf:"upf_ul_map"`
 }
 
 // XdpUpfGtpuVariableSpecs contains global variables before they are loaded into the kernel.
@@ -165,16 +179,20 @@ func (o *XdpUpfGtpuObjects) Close() error {
 //
 // It can be passed to LoadXdpUpfGtpuObjects or ebpf.CollectionSpec.LoadAndAssign.
 type XdpUpfGtpuMaps struct {
-	UpfConfigMap *ebpf.Map `ebpf:"upf_config_map"`
-	UpfDlMap     *ebpf.Map `ebpf:"upf_dl_map"`
-	UpfRuleStats *ebpf.Map `ebpf:"upf_rule_stats"`
-	UpfUlMap     *ebpf.Map `ebpf:"upf_ul_map"`
+	UpfConfigMap     *ebpf.Map `ebpf:"upf_config_map"`
+	UpfDl6Map        *ebpf.Map `ebpf:"upf_dl6_map"`
+	UpfDlMap         *ebpf.Map `ebpf:"upf_dl_map"`
+	UpfEnrichXsksMap *ebpf.Map `ebpf:"upf_enrich_xsks_map"`
+	UpfRuleStats     *ebpf.Map `ebpf:"upf_rule_stats"`
+	UpfUlMap         *ebpf.Map `ebpf:"upf_ul_map"`
 }
 
 func (m *XdpUpfGtpuMaps) Close() error {
 	return _XdpUpfGtpuClose(
 		m.UpfConfigMap,
+		m.UpfDl6Map,
 		m.UpfDlMap,
+		m.UpfEnrichXsksMap,
 		m.UpfRuleStats,
 		m.UpfUlMap,
 	)

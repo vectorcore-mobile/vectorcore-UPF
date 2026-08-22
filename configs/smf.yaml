@@ -63,11 +63,22 @@ apns:
     mtu: 1400
     # P-CSCF (IMS/VoLTE) IPv4 addresses, offered via the PCO container
     # (container ID 0x000C) when the UE requests them. Optional, up to 3
-    # (TS 24.008 §10.5.6.3.1's own stated ceiling). P-CSCF IPv6 (0x0001)
-    # is not implemented — no IPv6/IPv4v6 PDN type support yet (Stage E).
+    # (TS 24.008 §10.5.6.3.1's own stated ceiling). P-CSCF IPv6 is
+    # pcscf_v6 below (Stage E Phase 13).
     pcscf:
       - "192.0.2.10"
       - "192.0.2.11"
+    # IPv6 (Stage E Phase 13): a parent prefix this APN allocates per-UE
+    # /64 prefixes from (TS 29.274 §8.14's own fixed-/64 rule). Empty (the
+    # default) means this APN accepts PDN Type IPv4 only — IPv6/IPv4v6
+    # Create Session Requests are rejected. dns_v6/pcscf_v6 mirror
+    # dns/pcscf above (containers 0x0003/0x0001), only meaningful with
+    # ipv6_pool set.
+    ipv6_pool: "2001:db8:45::/48"
+    dns_v6:
+      - "2001:4860:4860::8888"
+    pcscf_v6:
+      - "2001:db8:45:ffff::10"
     # Static local PCEF policy (Stage B Phase 7, internal/smf/policy) —
     # SMF-local config only, never a PCRF. AMBR ceilings cap (not
     # replace) whatever MBR the SGW/MME signaled, per TS 23.401 §4.7.3's
@@ -122,6 +133,16 @@ apns:
     # S5/S8-C sessions. Requires s6b.enabled (below) to also be true.
     # Only appropriate to set on APNs actually reachable via S2b.
     s6b_imsauth: false
+    # Header enrichment (Stage F Phase 14, TS 29.244 §8.2.67) — disabled by
+    # default; an APN with no header_enrichment block never enriches uplink
+    # traffic. Design settled directly with the user: match scope is fixed
+    # at uplink TCP port 80 (cleartext HTTP) only, intended for a dedicated
+    # MMSC-facing APN, not general internet. Only "msisdn" is implemented
+    # as a source_attribute this phase.
+    header_enrichment:
+      enabled: false
+      header_name: "X-WAP-Network-Client-MSISDN"
+      source_attribute: "msisdn"
 
 # PFCP client toward the UPF (Stage A Phase 3, internal/smf/pfcpclient /
 # internal/smf/dataplane.PFCPProvisioner). See CLAUDE.md rule C21.

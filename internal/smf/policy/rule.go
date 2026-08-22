@@ -45,7 +45,52 @@ type Rule struct {
 	// in response to any dynamic trigger (no Gx, no PCRF — the same hard
 	// boundary as Phase 7's local policy engine).
 	DedicatedBearer *DedicatedBearerRule
+
+	// HeaderEnrichment is this APN's static header-enrichment rule (Stage F
+	// Phase 14), or the zero value (Enabled=false) if this APN never
+	// enriches uplink HTTP traffic. Same "local operator config, never a
+	// PCRF/dynamic decision" framing as everything else in this package —
+	// TS 29.244 §5.2.3/§8.2.67 defines the wire mechanism (a Header
+	// Enrichment IE on the uplink FAR), not which APNs use it or what value
+	// to insert; that is this project's own config surface, matching
+	// Cisco StarOS's xheader-format/charging-action model design
+	// discussed for this phase (a named header + a source attribute).
+	HeaderEnrichment HeaderEnrichmentRule
 }
+
+// HeaderEnrichmentRule is one APN's static header-enrichment specification
+// (Stage F Phase 14). Match scope is fixed at uplink TCP port 80
+// (cleartext HTTP) — no per-destination-host matching, since this is
+// intended for a dedicated MMSC-facing APN, not general internet (design
+// decision, not a spec requirement — TS 29.244 places no port restriction
+// on Header Enrichment, this project's own dataplane architecture does,
+// see ebpf/xdp_upf_gtpu.c's ACTION_ENRICH comment).
+type HeaderEnrichmentRule struct {
+	Enabled bool
+	// HeaderName is the HTTP header field name to insert, e.g.
+	// "X-WAP-Network-Client-MSISDN" — operator-configured, not spec-fixed
+	// (TS 29.244 §8.2.67's NOTE: header name/value "shall comply with the
+	// HTTP header field format", nothing more specific).
+	HeaderName string
+	// SourceAttribute names which session attribute supplies the header's
+	// value. Only SourceAttributeMSISDN is implemented this phase — the
+	// type exists so a second source attribute could be added later
+	// without a rewrite (mirroring Cisco's "variable bearer mdn" being one
+	// of several possible bound variables), not because this phase needs
+	// more than one.
+	SourceAttribute SourceAttribute
+}
+
+// SourceAttribute is a session attribute a HeaderEnrichmentRule can source
+// its header value from.
+type SourceAttribute uint8
+
+const (
+	// SourceAttributeMSISDN sources the header value from the session's
+	// MSISDN (internal/smf/session.Session.MSISDN) — the only source
+	// attribute this phase implements.
+	SourceAttributeMSISDN SourceAttribute = iota
+)
 
 // DedicatedBearerRule is one APN's static dedicated-bearer specification.
 // QCI/ARP here are genuinely locally decided (unlike the default bearer's

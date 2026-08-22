@@ -17,14 +17,39 @@ import (
 const DefaultPath = "/etc/vectorcore/upf/upf.yaml"
 
 type Config struct {
-	UPF       UPFConfig       `yaml:"upf"`
-	PFCP      PFCPConfig      `yaml:"pfcp"`
-	Dataplane DataplaneConfig `yaml:"dataplane"`
-	Logging   LoggingConfig   `yaml:"logging"`
-	API       APIConfig       `yaml:"api"`
-	Metrics   MetricsConfig   `yaml:"metrics"`
-	Shutdown  ShutdownConfig  `yaml:"shutdown"`
-	Charging  ChargingConfig  `yaml:"charging"`
+	UPF        UPFConfig        `yaml:"upf"`
+	PFCP       PFCPConfig       `yaml:"pfcp"`
+	Dataplane  DataplaneConfig  `yaml:"dataplane"`
+	Logging    LoggingConfig    `yaml:"logging"`
+	API        APIConfig        `yaml:"api"`
+	Metrics    MetricsConfig    `yaml:"metrics"`
+	Shutdown   ShutdownConfig   `yaml:"shutdown"`
+	Charging   ChargingConfig   `yaml:"charging"`
+	Enrichment EnrichmentConfig `yaml:"enrichment"`
+}
+
+// EnrichmentConfig configures Stage F Phase 14b's AF_XDP header-
+// enrichment runtime (internal/upf/enrichrunner). Enabled defaults to
+// false: no AF_XDP socket is opened and no veth re-injection interface is
+// touched unless an operator explicitly turns this on — matching this
+// project's other opt-in runtime components. AccessInterface/QueueID
+// identify where ebpf/xdp_upf_gtpu.c's ACTION_ENRICH redirects frames
+// (the RX side, upf_enrich_xsks_map); LoopbackVethLocal/LoopbackVethPeer
+// name a pre-provisioned veth pair (this component does not create or
+// tear down network topology itself, matching how this project's own
+// SGi/S5-U interfaces are pre-provisioned by deployment tooling, not
+// invented at runtime — see internal/dataplane/bpf's own interface
+// handling for the same convention) whose peer end must already have
+// this UPF's XDP program attached (so re-injected, already-enriched
+// frames get the exact same FIB/DSCP/counter treatment as any other
+// uplink flow — see struct upf_config's enrich_loopback_ifindex doc
+// comment in ebpf/xdp_upf_gtpu.c for why this is required, not optional).
+type EnrichmentConfig struct {
+	Enabled           bool   `yaml:"enabled"`
+	AccessInterface   string `yaml:"access_interface"`
+	QueueID           int    `yaml:"queue_id"`
+	LoopbackVethLocal string `yaml:"loopback_veth_local"`
+	LoopbackVethPeer  string `yaml:"loopback_veth_peer"`
 }
 
 // ChargingConfig controls URR usage-report polling (Stage C Phase 10,
@@ -206,6 +231,14 @@ func (c *Config) validate() error {
 		}
 		if len(c.Dataplane.SGiInterfaces) == 0 {
 			return fmt.Errorf("dataplane.sgi_interfaces must have at least one entry when dataplane.attach_on_start is true")
+		}
+	}
+	if c.Enrichment.Enabled {
+		if c.Enrichment.AccessInterface == "" {
+			return fmt.Errorf("enrichment.access_interface must be set when enrichment.enabled is true")
+		}
+		if c.Enrichment.LoopbackVethLocal == "" || c.Enrichment.LoopbackVethPeer == "" {
+			return fmt.Errorf("enrichment.loopback_veth_local and enrichment.loopback_veth_peer must both be set when enrichment.enabled is true")
 		}
 	}
 	seenNI := make(map[string]struct{}, len(c.Dataplane.SGiInterfaces))

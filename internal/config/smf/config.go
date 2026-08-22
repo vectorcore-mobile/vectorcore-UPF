@@ -97,9 +97,25 @@ type APNConfig struct {
 	// (see validate()), but the spec's own stated ceiling: "If more than 3
 	// instances of the P-CSCF IPv4 Address logical unit are received by
 	// the MS then the MS may ignore all but the first 3 instances."
-	// P-CSCF IPv6 (container 0x0001) is not implemented — this project
-	// has no IPv6/IPv4v6 PDN type support yet (Stage E).
+	// P-CSCF IPv6 (container 0x0001) is PCSCFv6 below, added Stage E
+	// Phase 13.
 	PCSCF []string `yaml:"pcscf"`
+	// IPv6Pool is a parent IPv6 prefix (e.g. "2001:db8:45::/48") this
+	// APN allocates per-UE /64 prefixes from (Stage E Phase 13, TS
+	// 29.274 §8.14's own fixed-/64 rule — see internal/smf/ippool.Pool6).
+	// Empty (the default) means this APN accepts PDN Type IPv4 only —
+	// PDN Type IPv6/IPv4v6 Create Session Requests are rejected with
+	// Cause=Preferred PDN Type Not Supported, same as before this phase.
+	IPv6Pool string `yaml:"ipv6_pool"`
+	// DNSv6/PCSCFv6 are this APN's IPv6 equivalents of DNS/PCSCF above —
+	// TS 24.008 §10.5.6.3.1 containers 0x0003 (DNS Server IPv6 Address)
+	// and 0x0001 (P-CSCF IPv6 Address), Stage E Phase 13. Only offered
+	// when IPv6Pool is set (meaningless for an IPv4-only APN) and only
+	// when the UE's request PCO actually asked for them, same
+	// request/configured-gating discipline as every other PCO container
+	// this project offers.
+	DNSv6   []string `yaml:"dns_v6"`
+	PCSCFv6 []string `yaml:"pcscf_v6"`
 	// PCC is this APN's static local policy (Stage B Phase 7) — see
 	// PCCConfig's doc comment for why this is local operator config, not
 	// a spec-derived or PCRF-sourced value.
@@ -126,6 +142,33 @@ type APNConfig struct {
 	// unless s6b.enabled is also true (see validate()) — the client that
 	// would actually perform the authorization must exist.
 	S6bIMSAuth bool `yaml:"s6b_imsauth"`
+
+	// HeaderEnrichment (Stage F Phase 14) is this APN's static
+	// header-enrichment configuration — TS 29.244 §5.2.3/§8.2.67's Header
+	// Enrichment IE, attached to this session's uplink FAR only when
+	// enabled. See HeaderEnrichmentConfig's doc comment.
+	HeaderEnrichment HeaderEnrichmentConfig `yaml:"header_enrichment"`
+}
+
+// HeaderEnrichmentConfig is one APN's static header-enrichment rule (Stage
+// F Phase 14, internal/smf/policy.HeaderEnrichmentRule). Enabled defaults
+// to false — an APN with no header_enrichment block configured never
+// enriches uplink traffic, matching every other per-APN opt-in in this
+// struct (Charging, PCC, S6bIMSAuth). Design settled directly with the
+// user before implementation: match scope is fixed at uplink TCP port 80
+// (cleartext HTTP) only, intended for a dedicated MMSC-facing APN, not
+// general internet — no per-destination-host matching this phase.
+type HeaderEnrichmentConfig struct {
+	Enabled bool `yaml:"enabled"`
+	// HeaderName is the HTTP header field name to insert, e.g.
+	// "X-WAP-Network-Client-MSISDN" (Cisco StarOS's xheader-format naming
+	// convention is the direct real-world precedent this phase's design
+	// discussion used). Required when Enabled (see validate()).
+	HeaderName string `yaml:"header_name"`
+	// SourceAttribute selects which session attribute supplies the
+	// header's value. Only "msisdn" is implemented this phase — required
+	// when Enabled (see validate()).
+	SourceAttribute string `yaml:"source_attribute"`
 }
 
 // ChargingConfig is one APN's PFCP usage-reporting (URR) configuration
@@ -646,6 +689,37 @@ func (c *Config) validate() error {
 		if _, err := netip.ParsePrefix(apn.IPv4Pool); err != nil {
 			return fmt.Errorf("apns: %q ipv4_pool %q: %w", apn.Name, apn.IPv4Pool, err)
 		}
+		if apn.IPv6Pool != "" {
+			prefix, err := netip.ParsePrefix(apn.IPv6Pool)
+			if err != nil {
+				return fmt.Errorf("apns: %q ipv6_pool %q: %w", apn.Name, apn.IPv6Pool, err)
+			}
+			if !prefix.Addr().Is6() || prefix.Addr().Is4In6() {
+				return fmt.Errorf("apns: %q ipv6_pool %q is not an IPv6 prefix", apn.Name, apn.IPv6Pool)
+			}
+			if prefix.Bits() > 64 {
+				return fmt.Errorf("apns: %q ipv6_pool %q is longer than /64 — cannot contain a whole UE /64 prefix (TS 29.274 §8.14's fixed /64)", apn.Name, apn.IPv6Pool)
+			}
+		}
+		if len(apn.DNSv6) > 0 && apn.IPv6Pool == "" {
+			return fmt.Errorf("apns: %q dns_v6 set but ipv6_pool is empty — IPv6 PCO content has no PDN context to be offered in", apn.Name)
+		}
+		for _, d := range apn.DNSv6 {
+			if addr, err := netip.ParseAddr(d); err != nil || !addr.Is6() || addr.Is4In6() {
+				return fmt.Errorf("apns: %q dns_v6 entry %q must be a valid IPv6 address", apn.Name, d)
+			}
+		}
+		if len(apn.PCSCFv6) > 3 {
+			return fmt.Errorf("apns: %q pcscf_v6: at most 3 addresses per TS 24.008 §10.5.6.3.1's own stated ceiling, got %d", apn.Name, len(apn.PCSCFv6))
+		}
+		if len(apn.PCSCFv6) > 0 && apn.IPv6Pool == "" {
+			return fmt.Errorf("apns: %q pcscf_v6 set but ipv6_pool is empty — IPv6 PCO content has no PDN context to be offered in", apn.Name)
+		}
+		for _, p := range apn.PCSCFv6 {
+			if addr, err := netip.ParseAddr(p); err != nil || !addr.Is6() || addr.Is4In6() {
+				return fmt.Errorf("apns: %q pcscf_v6 entry %q must be a valid IPv6 address", apn.Name, p)
+			}
+		}
 		if len(apn.DNS) > 2 {
 			return fmt.Errorf("apns: %q dns: at most 2 servers supported this phase, got %d", apn.Name, len(apn.DNS))
 		}
@@ -680,6 +754,14 @@ func (c *Config) validate() error {
 		}
 		if apn.Charging.RadiusEnabled && !c.Radius.Enabled {
 			return fmt.Errorf("apns: %q charging.radius_enabled requires radius.enabled to also be true", apn.Name)
+		}
+		if apn.HeaderEnrichment.Enabled {
+			if apn.HeaderEnrichment.HeaderName == "" {
+				return fmt.Errorf("apns: %q header_enrichment.header_name must be set when header_enrichment.enabled is true", apn.Name)
+			}
+			if apn.HeaderEnrichment.SourceAttribute != "msisdn" {
+				return fmt.Errorf("apns: %q header_enrichment.source_attribute must be \"msisdn\" (the only implemented source attribute), got %q", apn.Name, apn.HeaderEnrichment.SourceAttribute)
+			}
 		}
 		if db := apn.PCC.DedicatedBearer; db.QCI != 0 {
 			switch db.FilterDirection {
