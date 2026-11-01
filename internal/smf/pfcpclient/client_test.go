@@ -71,8 +71,8 @@ func TestClientServer_AssociateEstablishModifyDelete(t *testing.T) {
 		t.Fatal("Associated() = false after successful Associate()")
 	}
 
-	if err := c.Heartbeat(context.Background()); err != nil {
-		t.Fatalf("Heartbeat: %v", err)
+	if ts, err := c.Heartbeat(context.Background()); err != nil || ts != 1000 {
+		t.Fatalf("Heartbeat = %d, %v; want the UPF's Recovery Time Stamp 1000", ts, err)
 	}
 
 	ueIP := netip.MustParseAddr("10.45.0.2")
@@ -141,7 +141,7 @@ func TestClientServer_AssociateEstablishModifyDelete(t *testing.T) {
 	// establishment must succeed and the UPF must still be responsive).
 	delCtx, delCancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer delCancel()
-	if err := c.DeleteSession(delCtx, result.UPSEID); err != nil {
+	if _, err := c.DeleteSession(delCtx, result.UPSEID); err != nil {
 		t.Fatalf("DeleteSession: %v", err)
 	}
 	if _, ok := srv.Session(result.UPSEID); ok {
@@ -224,7 +224,7 @@ func TestServer_UnknownSEID_SessionContextNotFound(t *testing.T) {
 		t.Fatalf("Associate: %v", err)
 	}
 
-	if err := c.DeleteSession(context.Background(), 0xDEADBEEF); err == nil {
+	if _, err := c.DeleteSession(context.Background(), 0xDEADBEEF); err == nil {
 		t.Fatal("DeleteSession on unknown SEID succeeded, want rejection")
 	}
 	if err := c.ModifySession(context.Background(), 0xDEADBEEF, nil); err == nil {

@@ -12,6 +12,15 @@ type DeleteSessionRequest struct {
 	EBI        *ie.IE // Linked EPS Bearer ID — C
 	Indication *ie.IE // opaque passthrough
 	Recovery   *ie.IE
+	// FTEID is the Sender F-TEID for Control Plane (instance 0, audit
+	// M-1): "O | This IE may be included on the S5/S8 and S2a/S2b
+	// interfaces. If the Sender F-TEID for Control Plane is received by the
+	// PGW, the PGW shall only accept the Delete Session Request message
+	// when the Sender F-TEID for Control Plane in this message is the same
+	// as the Sender F-TEID for Control Plane that was last received in
+	// either the Create Session Request message or the Modify Bearer
+	// Request message on the given interface."
+	FTEID *ie.IE
 }
 
 // ParseDeleteSessionRequest decodes a Delete Session Request. No mandatory
@@ -28,6 +37,10 @@ func ParseDeleteSessionRequest(h Header, ies []*ie.IE) *DeleteSessionRequest {
 			req.Indication = i
 		case ie.TypeRecovery:
 			req.Recovery = i
+		case ie.TypeFTEID:
+			if i.Instance == 0 && req.FTEID == nil { // §7.7.10: the first one
+				req.FTEID = i
+			}
 		}
 	}
 	return req

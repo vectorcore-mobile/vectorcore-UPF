@@ -47,8 +47,12 @@ const (
 // phase uses are defined; see the compliance doc for the full extracted
 // table.
 const (
-	CauseRequestAccepted              uint8 = 16
-	CauseContextNotFound              uint8 = 64
+	CauseRequestAccepted uint8 = 16
+	CauseContextNotFound uint8 = 64
+	// CauseInvalidLength (audit M-5): Table 8.4-1 "Rejection in a Response
+	// / triggered message. See NOTE 1. | 67 | Invalid length" — TS 29.274
+	// §7.7.3 (message length) and §7.7.7 (IE length).
+	CauseInvalidLength                uint8 = 67
 	CauseMandatoryIEIncorrect         uint8 = 69
 	CauseMandatoryIEMissing           uint8 = 70
 	CauseSystemFailure                uint8 = 72
@@ -60,6 +64,47 @@ const (
 	// rejection) — TS 29.274 Rel-15 Cause value table (docs/specs/29274-f90.docx):
 	// "92 | User authentication failed".
 	CauseUserAuthenticationFailed uint8 = 92
+	// Audit M-2 (access handover), Table 8.4-1: "4 | RAT changed from
+	// 3GPP to Non-3GPP" and "10 | Access changed from Non-3GPP to 3GPP".
+	// §7.2.9.2: a Delete Bearer Request "shall be sent on S5/S8 ... if the
+	// message is caused by a handover ... from 3GPP to non-3GPP ... the
+	// Cause value shall be set to "RAT changed from 3GPP to Non-3GPP"" and
+	// "on the S2a/S2b interface if the message is caused by handover from
+	// non-3GPP to 3GPP ... "Access changed from Non-3GPP to 3GPP"".
+	CauseRATChangedFrom3GPPToNon3GPP    uint8 = 4
+	CauseAccessChangedFromNon3GPPTo3GPP uint8 = 10
+	// Audit H-1 (PDN connections released after the UPF lost them), Table
+	// 8.4-1: "Request / Initial message | 8 | Reactivation Requested".
+	CauseReactivationRequested uint8 = 8
+	// Audit M-1 (Modify Bearer), Table 8.4-1: "Acceptance in a Response /
+	// triggered message. See NOTE 1. | 17 | Request accepted partially",
+	// "Rejection in a Response / triggered message. See NOTE 1. | 68 |
+	// Service not supported" and "... | 109 | Invalid peer".
+	CauseRequestAcceptedPartially uint8 = 17
+	CauseServiceNotSupported      uint8 = 68
+	CauseInvalidPeer              uint8 = 109
+)
+
+// IndicationHI is the Handover Indication flag of the Indication IE's
+// first value octet — TS 29.274 Rel-15 Figure 8.12-1, octet 5: "DAF | DTF
+// | HI | DFI | OI | ISRSI | ISRAI | SGWCI" (bits 8..1), so HI is bit 6;
+// §8.12: "Bit 6 – HI (Handover Indication): If this bit is set to 1 over
+// S11/S4 and S5/S8 interfaces, it shall indicate a UE handover attach.
+// ... If this bit is set to 1 over GTP based S2b interface, it shall
+// indicate a UE handover from 3GPP access to Untrusted Non-3GPP Access and
+// UE requested IP address preservation." Octets 1-4 are the IE header, so
+// octet 5 is Value[0].
+const IndicationHI uint8 = 0x20
+
+// RAT Type values — TS 29.274 Rel-15 Table 8.17-1 (Value (Decimal)).
+const (
+	RATTypeUTRAN   uint8 = 1 // "UTRAN | 1"
+	RATTypeGERAN   uint8 = 2 // "GERAN | 2"
+	RATTypeWLAN    uint8 = 3 // "WLAN | 3"
+	RATTypeGAN     uint8 = 4 // "GAN | 4"
+	RATTypeEUTRAN  uint8 = 6 // "EUTRAN (WB-E-UTRAN) | 6"
+	RATTypeVirtual uint8 = 7 // "Virtual | 7"
+	RATTypeNBIoT   uint8 = 8 // "EUTRAN-NB-IoT | 8"
 )
 
 // PDN Type values per TS 29.274 Rel-15 §8.34 Table 8.34-1 / Table 8.14-1.
@@ -151,6 +196,16 @@ func NewAPN(apn string) *IE { return &IE{Type: TypeAPN, Value: encodeAPN(apn)} }
 func NewPDNType(pdnType uint8) *IE { return &IE{Type: TypePDNType, Value: []byte{pdnType & 0x07}} }
 
 func NewEBI(ebi uint8) *IE { return &IE{Type: TypeEBI, Value: []byte{ebi & 0x0F}} }
+
+// NewEBIInstance is NewEBI at a given instance — for messages that carry
+// EBI IEs with distinct meanings by instance, e.g. Delete Bearer Request
+// (Table 7.2.9.2-1: Linked EPS Bearer ID instance 0, EPS Bearer IDs
+// instance 1).
+func NewEBIInstance(ebi, instance uint8) *IE {
+	e := NewEBI(ebi)
+	e.Instance = instance
+	return e
+}
 
 // NewFTEID creates an F-TEID IE per TS 29.274 Rel-15 §8.22.
 //
@@ -310,11 +365,31 @@ func (i *IE) PCOValue() ([]byte, error) {
 	return i.Value, nil
 }
 
+// IMSIValue decodes an IMSI IE and rejects a value TS 29.274 §8.3 does not
+// allow (audit M-5: a semantically invalid mandatory IE is "Mandatory IE
+// incorrect", §7.7.8): "encoded as TBCD digits, i.e. digits from 0 through
+// 9 are encoded "0000" to "1001". When there is an odd number of digits,
+// bits 8 to 5 of the last octet are encoded with the filler "1111". The
+// maximum number of digits is 15."
 func (i *IE) IMSIValue() (string, error) {
 	if i.Type != TypeIMSI {
 		return "", fmt.Errorf("IE type %d is not IMSI", i.Type)
 	}
-	return decodeTBCD(i.Value), nil
+	if len(i.Value) == 0 {
+		return "", fmt.Errorf("IMSI has no digits")
+	}
+	for n, v := range i.Value {
+		lo, hi := v&0x0F, v>>4
+		last := n == len(i.Value)-1
+		if lo > 9 || (hi > 9 && !(last && hi == 0x0F)) {
+			return "", fmt.Errorf("IMSI octet %d (%#02x) is not TBCD digits (§8.3)", n+1, v)
+		}
+	}
+	digits := decodeTBCD(i.Value)
+	if len(digits) > 15 {
+		return "", fmt.Errorf("IMSI has %d digits, more than 15 (§8.3)", len(digits))
+	}
+	return digits, nil
 }
 
 func (i *IE) MSISDNValue() (string, error) {
@@ -341,11 +416,40 @@ func (i *IE) CauseValue() (uint8, error) {
 	return i.Value[0], nil
 }
 
+// APNValue decodes an APN IE and rejects a value whose label structure is
+// broken (audit M-5, §7.7.8 "Mandatory IE incorrect"). TS 24.008
+// §10.5.6.1: "The Access point name is a label or a fully qualified domain
+// name according to DNS naming conventions", in an IE "with a minimum
+// length of 3 octets and a maximum length of 102 octets" (a value of 1 to
+// 100 octets). RFC 1035 §3.1 (DNS): "Each label is represented as a one
+// octet length field followed by that number of octets ... The high order
+// two bits of every length octet must be zero, and the remaining six bits
+// of the length field limit the label to 63 octets or less." An empty
+// label is accepted only as the very last octet (the root label). The
+// characters inside labels are not checked: their rules are in TS 23.003
+// §9.1, which could not be obtained (see
+// docs/compliance/m4-m5-response-path-fixes.md).
 func (i *IE) APNValue() (string, error) {
 	if i.Type != TypeAPN {
 		return "", fmt.Errorf("IE type %d is not APN", i.Type)
 	}
-	return decodeAPN(i.Value), nil
+	b := i.Value
+	if len(b) < 1 || len(b) > 100 {
+		return "", fmt.Errorf("APN value of %d octets, want 1 to 100 (TS 24.008 §10.5.6.1)", len(b))
+	}
+	for n := 0; n < len(b); {
+		l := int(b[n])
+		switch {
+		case l&0xC0 != 0:
+			return "", fmt.Errorf("APN label length octet %#02x has its high bits set (RFC 1035 §3.1)", b[n])
+		case l == 0 && n != len(b)-1:
+			return "", fmt.Errorf("APN has an empty label before its end")
+		case n+1+l > len(b):
+			return "", fmt.Errorf("APN label of %d octets runs past the value", l)
+		}
+		n += 1 + l
+	}
+	return decodeAPN(b), nil
 }
 
 func (i *IE) PDNTypeValue() (uint8, error) {
@@ -509,6 +613,24 @@ func (i *IE) RATTypeValue() (uint8, error) {
 	return i.Value[0], nil
 }
 
+// IndicationHIValue reports whether an Indication IE has the HI flag set
+// (see IndicationHI). A nil IE is "not set": §8.12 "The receiver shall
+// consider the value of the applicable flags as "0", if the Indication IE
+// is applicable for the message but not included in the message by the
+// sender."
+func (i *IE) IndicationHIValue() (bool, error) {
+	if i == nil {
+		return false, nil
+	}
+	if i.Type != TypeIndication {
+		return false, fmt.Errorf("IE type %d is not Indication", i.Type)
+	}
+	if len(i.Value) < 1 {
+		return false, fmt.Errorf("Indication IE too short")
+	}
+	return i.Value[0]&IndicationHI != 0, nil
+}
+
 // ChildIEs parses a grouped IE's value into child IEs (e.g. Bearer Context).
 func (i *IE) ChildIEs() ([]*IE, error) {
 	return ParseIEs(i.Value)
@@ -592,8 +714,8 @@ func decodeAPN(b []byte) string {
 	for i < len(b) {
 		n := int(b[i])
 		i++
-		if i+n > len(b) {
-			break
+		if n == 0 || i+n > len(b) {
+			break // the root label, or a truncated label
 		}
 		if len(out) > 0 {
 			out = append(out, '.')

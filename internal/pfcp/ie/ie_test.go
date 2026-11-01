@@ -405,14 +405,16 @@ func TestMBRGBRWireFormat(t *testing.T) {
 }
 
 // TestSDFFilterWireFormat derives the golden vector from TS 29.244 Rel-15
-// §8.2.5 Figure 8.2.5-1 (Type=23=0x17, Octet 5 flags: bit 1=FD) plus this
-// project's own scoped-down Flow Description content (SDFFilter's doc
-// comment): 2-byte Length of Flow Description, then a fixed 3-byte
-// protocol+remote-port encoding.
+// §8.2.5 Figure 8.2.5-1 (Type=23=0x17; octet 5 flags "Spare | Spare |
+// Spare | BID | FL | SPI | TTC | FD" with FD = bit 1; octet 6 Spare;
+// "Length of Flow Description"; then the Flow Description) and TS 29.212
+// §5.4.2's IPFilterRule text ("permit", "out", decimal protocol or "ip",
+// remote "any" or address, local "assigned").
 func TestSDFFilterWireFormat(t *testing.T) {
-	f := ie.SDFFilter{Protocol: 17, RemotePort: 5060} // 17=0x11, 5060=0x13C4
+	const fd = "permit out 17 from any 5060 to assigned"
+	f := ie.SDFFilter{Protocol: 17, RemotePort: 5060}
 	got := ie.NewSDFFilter(f).Marshal()
-	want := []byte{0x00, 0x17, 0x00, 0x06, 0x01, 0x00, 0x03, 0x11, 0x13, 0xC4}
+	want := append([]byte{0x00, 0x17, 0x00, byte(4 + len(fd)), 0x01, 0x00, 0x00, byte(len(fd))}, fd...)
 	if !bytes.Equal(got, want) {
 		t.Fatalf("NewSDFFilter(%+v).Marshal() = % x, want % x", f, got, want)
 	}
@@ -421,37 +423,55 @@ func TestSDFFilterWireFormat(t *testing.T) {
 		t.Fatalf("SDFFilterValue = %+v err=%v, want %+v", decoded, err, f)
 	}
 
-	// Wildcard-both-fields is a legal encoding this codebase never
-	// produces itself (config validation requires at least one component,
-	// see internal/config/smf/config.go) but must still decode cleanly if
-	// ever received.
-	zero := ie.SDFFilter{}
-	gotZero := ie.NewSDFFilter(zero).Marshal()
-	decodedZero, err := (&ie.IE{Type: ie.TypeSDFFilter, Value: gotZero[4:]}).SDFFilterValue()
-	if err != nil || decodedZero != zero {
-		t.Fatalf("SDFFilterValue (zero) = %+v err=%v, want %+v", decodedZero, err, zero)
+	for _, c := range []struct {
+		f  ie.SDFFilter
+		fd string
+	}{
+		{ie.SDFFilter{}, "permit out ip from any to assigned"},
+		{ie.SDFFilter{Protocol: 6, Remote: netip.MustParsePrefix("192.0.2.0/24"), RemotePort: 80, RemotePortHigh: 88, LocalPort: 1024, LocalPortHigh: 65535},
+			"permit out 6 from 192.0.2.0/24 80-88 to assigned 1024-65535"},
+		{ie.SDFFilter{Protocol: 17, Remote: netip.MustParsePrefix("2001:db8::53/128"), RemotePort: 53},
+			"permit out 17 from 2001:db8::53 53 to assigned"},
+	} {
+		if got := c.f.FlowDescription(); got != c.fd {
+			t.Fatalf("FlowDescription(%+v) = %q, want %q", c.f, got, c.fd)
+		}
+		raw := ie.NewSDFFilter(c.f).Marshal()
+		back, err := (&ie.IE{Type: ie.TypeSDFFilter, Value: raw[4:]}).SDFFilterValue()
+		if err != nil || back != c.f {
+			t.Fatalf("SDFFilterValue(%q) = %+v err=%v, want %+v", c.fd, back, err, c.f)
+		}
 	}
+}
+
+func sdfValue(flags byte, fd string) []byte {
+	return append([]byte{flags, 0x00, byte(len(fd) >> 8), byte(len(fd))}, fd...)
 }
 
 // TestSDFFilterValue_RejectsUnsupportedVariants covers every rejection
 // path SDFFilterValue documents, per C17's "exercise every spec-defined
-// flag state, not only the states this phase sends" applied to the flags
-// octet's TTC/SPI/FL/BID bits.
+// flag state" applied to octet 5's FD/TTC/SPI/FL/BID bits, and TS 29.212
+// §5.4.2's restrictions on the Flow Description.
 func TestSDFFilterValue_RejectsUnsupportedVariants(t *testing.T) {
+	const ok = "permit out 17 from any 5060 to assigned"
 	cases := []struct {
 		name string
 		v    []byte
 	}{
 		{"empty", nil},
-		{"FD bit not set", []byte{0x00}},
-		{"TTC bit set", []byte{0x03, 0x00, 0x03, 17, 0x13, 0xC4}},
-		{"SPI bit set", []byte{0x05, 0x00, 0x03, 17, 0x13, 0xC4}},
-		{"FL bit set", []byte{0x09, 0x00, 0x03, 17, 0x13, 0xC4}},
-		{"BID bit set", []byte{0x11, 0x00, 0x03, 17, 0x13, 0xC4}},
-		{"missing length octets", []byte{0x01}},
-		{"declared length exceeds actual", []byte{0x01, 0x00, 0x05, 17, 0x13, 0xC4}},
-		{"unsupported FD length (too short)", []byte{0x01, 0x00, 0x02, 17, 0x13}},
-		{"unsupported FD length (too long)", []byte{0x01, 0x00, 0x04, 17, 0x13, 0xC4, 0x00}},
+		{"FD bit not set", sdfValue(0x00, ok)},
+		{"TTC bit set", sdfValue(0x03, ok)},
+		{"SPI bit set", sdfValue(0x05, ok)},
+		{"FL bit set", sdfValue(0x09, ok)},
+		{"BID bit set", sdfValue(0x11, ok)},
+		{"missing length octets", []byte{0x01, 0x00}},
+		{"declared length exceeds actual", append([]byte{0x01, 0x00, 0x00, byte(len(ok) + 1)}, ok...)},
+		{"not IPFilterRule text", sdfValue(0x01, "\x11\x13\xc4")},
+		{"deny", sdfValue(0x01, "deny out 17 from any 5060 to assigned")},
+		{"direction in", sdfValue(0x01, "permit in 17 from assigned to any 5060")},
+		{"port list", sdfValue(0x01, "permit out 17 from any 53,5060 to assigned")},
+		{"destination address", sdfValue(0x01, "permit out 17 from any to 10.0.0.1")},
+		{"options", sdfValue(0x01, "permit out 6 from any to assigned established")},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -668,12 +688,24 @@ func FuzzParseIEs(f *testing.F) {
 		ie.NewMBR(ie.BitRate{UL: 1000, DL: 2000}).Marshal(),
 		ie.NewGBR(ie.BitRate{UL: 64, DL: 32}).Marshal(),
 		ie.NewTransportLevelMarking(46).Marshal(),
+		// Stage G Phase 15 (N4): QFI, including a spare-bits-set case.
+		ie.NewQFI(9).Marshal(),
+		ie.NewQFI(63).Marshal(),
+		(&ie.IE{Type: ie.TypeQFI, Value: []byte{0xFF}}).Marshal(),
+		(&ie.IE{Type: ie.TypeQFI, Value: []byte{}}).Marshal(),
 		// Stage F Phase 14:
 		ie.NewHeaderEnrichment(ie.HeaderTypeHTTP, "X-WAP-Network-Client-MSISDN", "15551234567").Marshal(),
 		ie.NewHeaderEnrichment(ie.HeaderTypeHTTP, "", "").Marshal(),
 		{0x00, 0x62, 0x00, 0x02, 0x00, 0x08}, // Header Enrichment: NameLen=8 but no name/value bytes follow (truncated)
 		ie.NewCreateQER(ie.NewQERID(1), ie.NewGateStatus(ie.GateStatus{UL: ie.GateOpen, DL: ie.GateOpen}), ie.NewMBR(ie.BitRate{UL: 1000, DL: 2000})).Marshal(),
 		ie.NewSDFFilter(ie.SDFFilter{Protocol: 17, RemotePort: 5060}).Marshal(),
+		// Audit C-4:
+		ie.NewSDFFilter(ie.SDFFilter{Protocol: 6, Remote: netip.MustParsePrefix("192.0.2.0/24"), RemotePort: 80, RemotePortHigh: 88, LocalPort: 1024, LocalPortHigh: 65535}).Marshal(),
+		ie.NewRedirectInformation(ie.RedirectInformation{AddressType: ie.RedirectAddressIPv4AndIPv6, Address: "192.0.2.1", OtherAddress: "2001:db8::1"}).Marshal(),
+		ie.NewCreateTrafficEndpoint(ie.NewTrafficEndpointID(1), ie.NewFTEIDChoose()).Marshal(),
+		ie.NewCreatedTrafficEndpoint(ie.NewTrafficEndpointID(1), ie.NewFTEIDv4(0x1234, netip.MustParseAddr("192.0.2.1"))).Marshal(),
+		ie.NewRemoveTrafficEndpoint(ie.NewTrafficEndpointID(1)).Marshal(),
+		ie.NewUPFunctionFeatures(ie.UPFunctionFeaturesQUOAC | ie.UPFunctionFeaturesPDIU | ie.UPFunctionFeaturesTREU).Marshal(),
 		// URR (Stage C Phase 10):
 		ie.NewURRID(1).Marshal(),
 		ie.NewMeasurementMethodVolume().Marshal(),
@@ -711,16 +743,17 @@ func FuzzParseIEs(f *testing.F) {
 // similarly-branching untrusted-input parser.
 func FuzzSDFFilterValue(f *testing.F) {
 	seeds := [][]byte{
-		{0x01, 0x00, 0x03, 0x11, 0x13, 0xC4},
-		{0x01, 0x00, 0x03, 0x00, 0x00, 0x00},
+		sdfValue(0x01, "permit out 17 from any 5060 to assigned"),
+		sdfValue(0x01, "permit out ip from any to assigned"),
+		sdfValue(0x01, "permit out 6 from 192.0.2.0/24 80-88 to assigned 1024-65535"),
+		sdfValue(0x01, "permit out 17 from 2001:db8::53 53 to assigned"),
 		nil,
 		{},
 		{0x00},
 		{0x01},
-		{0x03, 0x00, 0x03, 0x11, 0x13, 0xC4},
-		{0x11, 0x00, 0x03, 0x11, 0x13, 0xC4},
-		{0x01, 0x00, 0x05, 0x11, 0x13, 0xC4},
-		{0x01, 0x00, 0x02, 0x11, 0x13},
+		sdfValue(0x03, "permit out 17 from any 5060 to assigned"),
+		sdfValue(0x11, "permit out 17 from any 5060 to assigned"),
+		{0x01, 0x00, 0x00, 0x05, 0x11, 0x13, 0xC4},
 	}
 	for _, s := range seeds {
 		f.Add(s)
@@ -732,5 +765,52 @@ func FuzzSDFFilterValue(f *testing.F) {
 			}
 		}()
 		_, _ = (&ie.IE{Type: ie.TypeSDFFilter, Value: data}).SDFFilterValue()
+	})
+}
+
+// TestFailedRuleIDWireFormat: golden bytes from TS 29.244 Rel-15 Figure
+// 8.2.80-1 (Type 114 = 0x0072; octet 5 Rule ID Type per Table 8.2.80-1;
+// Rule ID value at the rule's own ID width — PDR ID 2 octets, FAR/QER/URR
+// ID 4 octets, BAR ID 1 octet).
+func TestFailedRuleIDWireFormat(t *testing.T) {
+	cases := []struct {
+		name     string
+		ruleType uint8
+		id       uint32
+		want     []byte
+	}{
+		{"PDR 1", ie.RuleIDTypePDR, 1, []byte{0x00, 0x72, 0x00, 0x03, 0x00, 0x00, 0x01}},
+		{"FAR 5", ie.RuleIDTypeFAR, 5, []byte{0x00, 0x72, 0x00, 0x05, 0x01, 0x00, 0x00, 0x00, 0x05}},
+		{"QER 2", ie.RuleIDTypeQER, 2, []byte{0x00, 0x72, 0x00, 0x05, 0x02, 0x00, 0x00, 0x00, 0x02}},
+		{"URR 0x01020304", ie.RuleIDTypeURR, 0x01020304, []byte{0x00, 0x72, 0x00, 0x05, 0x03, 0x01, 0x02, 0x03, 0x04}},
+		{"BAR 9", ie.RuleIDTypeBAR, 9, []byte{0x00, 0x72, 0x00, 0x02, 0x04, 0x09}},
+	}
+	for _, c := range cases {
+		got := ie.NewFailedRuleID(c.ruleType, c.id).Marshal()
+		if !bytes.Equal(got, c.want) {
+			t.Fatalf("%s: % x, want % x", c.name, got, c.want)
+		}
+		rt, id, err := (&ie.IE{Type: ie.TypeFailedRuleID, Value: got[4:]}).FailedRuleIDValue()
+		if err != nil || rt != c.ruleType || id != c.id {
+			t.Fatalf("%s decode: type=%d id=%d err=%v", c.name, rt, id, err)
+		}
+	}
+	// Spare bits 8-6 of octet 5 are not part of the Rule ID Type.
+	if rt, _, err := (&ie.IE{Type: ie.TypeFailedRuleID, Value: []byte{0xE0, 0x00, 0x07}}).FailedRuleIDValue(); err != nil || rt != ie.RuleIDTypePDR {
+		t.Fatalf("spare bits leaked into Rule ID Type: %d %v", rt, err)
+	}
+	for _, bad := range [][]byte{nil, {0x00, 0x01}, {0x01, 0, 0, 0}, {0x04}} {
+		if _, _, err := (&ie.IE{Type: ie.TypeFailedRuleID, Value: bad}).FailedRuleIDValue(); err == nil {
+			t.Fatalf("truncated % x accepted", bad)
+		}
+	}
+}
+
+func FuzzFailedRuleIDValue(f *testing.F) {
+	for _, s := range [][]byte{{0x00, 0x00, 0x01}, {0x01, 0, 0, 0, 5}, {0x04, 9}, {}, {0xFF}} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, v []byte) {
+		_, _, _ = (&ie.IE{Type: ie.TypeFailedRuleID, Value: v}).FailedRuleIDValue()
 	})
 }

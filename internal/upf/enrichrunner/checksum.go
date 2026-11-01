@@ -1,11 +1,16 @@
-// Package enrichrunner is the AF_XDP socket-owning runtime component for
-// Stage F Phase 14b, closing the gap Phase 14 deliberately deferred (see
+// Package enrichrunner is the ring-buffer/live-frame-reinjection runtime
+// component for header enrichment (originally Stage F Phase 14b/14c,
+// closing the gap Phase 14 deliberately deferred — see
 // internal/upf/enrichproxy's package doc comment and docs/compliance/
-// phase14-header-enrichment.md): it receives the still-GTP-U-encapsulated
-// frames ebpf/xdp_upf_gtpu.c's ACTION_ENRICH redirects into
-// upf_enrich_xsks_map, extracts the inner HTTP request, calls
-// internal/upf/enrichproxy.Enrich, rebuilds the frame around the modified
-// payload, and transmits it back out toward SGi.
+// phase14-header-enrichment.md; transport mechanism redesigned afterward,
+// see docs/compliance/header-enrichment-ringbuf-live-frames.md): it
+// receives frames ebpf/xdp_upf_gtpu.c's ACTION_ENRICH diverts into the
+// upf_enrich_ul_rb/upf_enrich_dl_rb ring buffers (still-GTP-U-
+// encapsulated for uplink, fully-processed for downlink), extracts the
+// inner HTTP request or ACK field, calls internal/upf/enrichproxy.Enrich
+// or Frame.AdjustAck, and hands the rebuilt frame back to the kernel via
+// BPF_PROG_RUN(BPF_F_TEST_XDP_LIVE_FRAMES) — never via any network
+// device.
 //
 // This is systems/dataplane engineering, not new 3GPP wire semantics — TS
 // 29.244's Header Enrichment IE (already implemented, Phase 14) is what

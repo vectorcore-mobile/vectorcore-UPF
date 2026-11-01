@@ -377,3 +377,30 @@ func FuzzParseSessionIEValues(f *testing.F) {
 		}
 	})
 }
+
+// TestIndicationHIValue: HI is TS 29.274 Rel-15 Figure 8.12-1 octet 5 bit
+// 6 (value octet 0, mask 0x20). Each of the eight octet-5 flags alone, and
+// a flag elsewhere in the IE, is checked so a wrong mask is caught (C17);
+// an absent IE reads as 0 (§8.12).
+func TestIndicationHIValue(t *testing.T) {
+	for bit := 0; bit < 8; bit++ {
+		v := byte(1) << bit
+		got, err := (&ie.IE{Type: ie.TypeIndication, Value: []byte{v, 0, 0}}).IndicationHIValue()
+		if err != nil || got != (v == 0x20) {
+			t.Errorf("octet 5 = %#02x: HI = %v, %v; want %v", v, got, err, v == 0x20)
+		}
+	}
+	// vectorcore-ePDG before its fix sent 00 00 02: octet 7 bit 2 is ISRAU, not HI.
+	if got, _ := (&ie.IE{Type: ie.TypeIndication, Value: []byte{0x00, 0x00, 0x02}}).IndicationHIValue(); got {
+		t.Error("octet 7 bit 2 (ISRAU) read as HI")
+	}
+	if got, err := (*ie.IE)(nil).IndicationHIValue(); got || err != nil {
+		t.Errorf("absent Indication IE: HI = %v, %v; want false, nil", got, err)
+	}
+	if _, err := (&ie.IE{Type: ie.TypeIndication}).IndicationHIValue(); err == nil {
+		t.Error("empty Indication IE accepted")
+	}
+	if _, err := (&ie.IE{Type: ie.TypeEBI, Value: []byte{0x20}}).IndicationHIValue(); err == nil {
+		t.Error("non-Indication IE accepted")
+	}
+}

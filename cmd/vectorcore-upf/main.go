@@ -20,8 +20,11 @@ import (
 	"vectorcore-upf/internal/metrics"
 	"vectorcore-upf/internal/pfcp/transport"
 	"vectorcore-upf/internal/upf/enrichrunner"
+	"vectorcore-upf/internal/upf/gtpu"
 	upfmetrics "vectorcore-upf/internal/upf/metrics"
+	"vectorcore-upf/internal/upf/neigh"
 	"vectorcore-upf/internal/upf/pfcpserver"
+	"vectorcore-upf/internal/upf/redirect"
 )
 
 // pfcpSessionSource adapts a live *pfcpserver.Server into
@@ -32,6 +35,15 @@ import (
 // internal/upf/enrichrunner/farlookup.go.
 type pfcpSessionSource struct {
 	srv *pfcpserver.Server
+}
+
+// redirectTargets adapts pfcpserver.Server.RedirectTarget to
+// redirect.Targets (audit C-4).
+type redirectTargets struct{ srv *pfcpserver.Server }
+
+func (r redirectTargets) RedirectTarget(teid uint32) (redirect.Target, bool) {
+	t, ok := r.srv.RedirectTarget(teid)
+	return redirect.Target{Redirect: t.Redirect, PeerTEID: t.PeerTEID, PeerIPv4: t.PeerIPv4}, ok
 }
 
 func (s pfcpSessionSource) All() []enrichrunner.SessionView {
@@ -177,6 +189,20 @@ func main() {
 		logger.Info("UPF: XDP dataplane attached",
 			"s5u_ifname", cfg.Dataplane.S5UIfname, "sgi_ifnames", sgiIfnames,
 			"driver_mode", cfg.Dataplane.DriverMode, "shared_interface", dp.SharedInterface())
+
+		// Audit M-10: the XDP program reports next hops it found no
+		// neighbour entry for; this resolves them so the fast path can
+		// forward again (bpf_fib_lookup never starts ARP/ND itself).
+		neighSrc, err := neigh.NewRingbufSource(dp.NeighRequestRingbuf())
+		if err != nil {
+			logger.Error("UPF: neighbour resolution ring buffer failed to open", "error", err)
+			os.Exit(1)
+		}
+		go func() { // Run closes neighSrc when ctx is cancelled
+			if err := neigh.New(neighSrc, neigh.NetlinkTrigger, logger.Logger).Run(ctx); err != nil {
+				logger.Error("UPF: neighbour resolution stopped", "error", err)
+			}
+		}()
 	} else {
 		logger.Warn("UPF: dataplane.attach_on_start is false — PFCP sessions will be established with no fast-path dataplane behind them")
 	}
@@ -186,17 +212,21 @@ func main() {
 	// no dataplane is attached, so upfmetrics.Collector's nil check works
 	// correctly — see StatsReader's doc comment.
 	var statsReader upfmetrics.StatsReader
+	// counterID resolves a PDR's rule-counter ID as allocated by the
+	// compiler (audit H-7); with no dataplane there are no counters.
+	counterID := func(uint64, uint16) uint32 { return 0 }
 	if dp != nil {
 		statsReader = dp
+		counterID = compiler.CounterID
 	}
-	metricsSrv.Registry().MustRegister(upfmetrics.New(pfcpSrv, statsReader, bpf.RuleCounterID))
+	metricsSrv.Registry().MustRegister(upfmetrics.New(pfcpSrv, statsReader, counterID))
 
 	// Stage C Phase 10: URR usage-report polling needs the same
 	// statsReader/counter-ID function as the metrics collector above, plus
 	// pfcpSrv's own outbound-capable Conn (set below, once the Serve loop
 	// is running — rule C9).
 	if pfcpStatsReader, ok := any(statsReader).(pfcpserver.StatsReader); ok {
-		pfcpSrv.SetStatsReader(pfcpStatsReader, bpf.RuleCounterID)
+		pfcpSrv.SetStatsReader(pfcpStatsReader, counterID)
 	}
 
 	pfcpConn.SetHandler(pfcpSrv.Handle)
@@ -211,77 +241,119 @@ func main() {
 	}()
 	pfcpSrv.SetConn(pfcpConn)
 	go pfcpSrv.RunURRPolling(ctx, time.Duration(cfg.Charging.URRPollIntervalSeconds)*time.Second)
+	// Audit H-1: this UPF's own Heartbeat Requests, so a restarted or
+	// unreachable SMF's sessions are deleted (TS 23.007 §17.1A.3).
+	go pfcpSrv.RunHeartbeat(ctx, time.Duration(cfg.PFCP.Heartbeat.IntervalSeconds)*time.Second, time.Duration(cfg.PFCP.Heartbeat.CPUnreachableSeconds)*time.Second)
 
-	// The XDP/eBPF dataplane (PDR/FAR/QER compiler, map lifecycle, GTP-U
-	// encap/decap) is added by Stage A Phase 4 per CLAUDE.md. This phase's
-	// UPF terminates PFCP and maintains full PDR/FAR state but moves no
-	// packets.
+	// GTP-U Echo responder on this UPF's S5/S8-U address (pfcp.node_ip —
+	// the address every Created PDR F-TEID advertises, and so the address
+	// vectorcore-sgw's SGW-U path prober sends Echo Requests to). TS 29.281
+	// Rel-15 §7.2.1: "Even if there is no path in use, a GTP-U peer shall
+	// be prepared to receive an Echo Request at any time and it shall
+	// reply with an Echo Response." Bound to that exact address, never a
+	// wildcard — see internal/upf/gtpu's doc comment. The XDP program
+	// passes every non-G-PDU GTP-U message to the kernel stack, so this
+	// socket receives them whether or not the dataplane is attached.
+	gtpuResponder, err := gtpu.Listen(&net.UDPAddr{IP: nodeIP.AsSlice(), Port: gtpu.Port}, logger.Logger)
+	if err != nil {
+		logger.Error("GTP-U Echo responder failed to start", "error", err)
+		os.Exit(1)
+	}
+	// Audit C-5: Error Indications (TS 29.281 §7.3.1) for G-PDUs with no
+	// context — decided from PFCP state (rule C21), set before Serve.
+	gtpuResponder.SetKnownTEID(pfcpSrv.HasLocalTEID)
+	// Audit H-1, TS 23.007 §17.1b.1: none for a configurable period after
+	// this (re)start.
+	gtpuResponder.SetErrorIndicationHoldoff(time.Now().Add(time.Duration(cfg.Dataplane.ErrorIndicationHoldoffSeconds) * time.Second))
+	go func() { // Serve closes the socket itself when ctx is cancelled
+		if err := gtpuResponder.Serve(ctx); err != nil {
+			logger.Error("GTP-U Echo responder stopped", "error", err)
+		}
+	}()
+	if dp != nil {
+		// With dataplane.unknown_teid: drop, unknown-TEID G-PDUs are
+		// dropped in XDP and reported here instead of reaching the socket.
+		// The ring buffer reader is the same plain adapter neigh uses.
+		teidSrc, err := neigh.NewRingbufSource(dp.UnknownTEIDRingbuf())
+		if err != nil {
+			logger.Error("UPF: unknown-TEID report ring buffer failed to open", "error", err)
+			os.Exit(1)
+		}
+		go func() { // closes teidSrc when ctx is cancelled
+			if err := gtpuResponder.RunUnknownTEIDReports(ctx, teidSrc); err != nil {
+				logger.Error("UPF: unknown-TEID reports stopped", "error", err)
+			}
+		}()
+	}
 
-	// Header enrichment AF_XDP runtime (Stage F Phase 14/14b/14c).
-	// Enrichment.Enabled defaults to false — no socket is opened and no
-	// interface is touched unless an operator explicitly turns this on
-	// (see internal/config/upf.EnrichmentConfig's doc comment).
-	var enrichRxSock *enrichrunner.AFXDPSocket
-	var enrichTxSock *enrichrunner.VethInjectSocket
+	// Header enrichment runtime (Stage F Phase 14/14b/14c; transport
+	// redesigned to ring buffers + BPF_PROG_RUN live-frame re-injection —
+	// see docs/compliance/header-enrichment-ringbuf-live-frames.md).
+	// Enrichment.Enabled defaults to false — nothing is opened unless an
+	// operator explicitly turns this on. No dedicated interface exists
+	// for this any more: the ring buffers and both re-injection programs
+	// are already part of the loaded XDP object, and re-injection uses
+	// this UPF's real S5/S8-U ifindex (dp.S5UIfindex()), not a separate
+	// enrichment-only interface.
+	var enrichRxSock *enrichrunner.DualRingbufSocket
 	if cfg.Enrichment.Enabled {
 		if dp == nil {
 			logger.Error("UPF: enrichment.enabled is true but dataplane.attach_on_start is false — header enrichment requires a working XDP dataplane")
 			os.Exit(1)
 		}
-		accessIface, err := net.InterfaceByName(cfg.Enrichment.AccessInterface)
+		ulSock, err := enrichrunner.NewRingbufSocket(dp.EnrichUplinkRingbuf())
 		if err != nil {
-			logger.Error("UPF: enrichment.access_interface lookup failed", "interface", cfg.Enrichment.AccessInterface, "error", err)
+			logger.Error("UPF: failed to open uplink enrichment ring buffer", "error", err)
 			os.Exit(1)
 		}
-		localIface, err := net.InterfaceByName(cfg.Enrichment.LoopbackVethLocal)
+		dlSock, err := enrichrunner.NewRingbufSocket(dp.EnrichDownlinkRingbuf())
 		if err != nil {
-			logger.Error("UPF: enrichment.loopback_veth_local lookup failed", "interface", cfg.Enrichment.LoopbackVethLocal, "error", err)
+			logger.Error("UPF: failed to open downlink enrichment ring buffer", "error", err)
 			os.Exit(1)
 		}
-		peerIface, err := net.InterfaceByName(cfg.Enrichment.LoopbackVethPeer)
-		if err != nil {
-			logger.Error("UPF: enrichment.loopback_veth_peer lookup failed", "interface", cfg.Enrichment.LoopbackVethPeer, "error", err)
-			os.Exit(1)
-		}
-		// The XDP program compares ctx->ingress_ifindex (the PEER end,
-		// where re-injected frames actually ingress — see
-		// EnrichmentConfig's own doc comment) against this value to
-		// recognize already-enriched traffic, never the local end this
-		// process writes to.
-		if err := dp.SetEnrichLoopbackIfindex(uint32(peerIface.Index)); err != nil {
-			logger.Error("UPF: failed to configure enrichment loopback ifindex", "error", err)
-			os.Exit(1)
-		}
-		enrichRxSock, err = enrichrunner.NewAFXDPSocket(accessIface.Index, cfg.Enrichment.QueueID)
-		if err != nil {
-			logger.Error("UPF: failed to open AF_XDP enrichment socket", "interface", cfg.Enrichment.AccessInterface, "queue", cfg.Enrichment.QueueID, "error", err)
-			os.Exit(1)
-		}
-		if err := dp.RegisterEnrichSocket(cfg.Enrichment.QueueID, enrichRxSock.FD()); err != nil {
-			logger.Error("UPF: failed to register enrichment AF_XDP socket into upf_enrich_xsks_map", "error", err)
-			os.Exit(1)
-		}
-		enrichTxSock, err = enrichrunner.NewVethInjectSocket(localIface.Index)
-		if err != nil {
-			logger.Error("UPF: failed to open enrichment loopback injection socket", "interface", cfg.Enrichment.LoopbackVethLocal, "error", err)
-			os.Exit(1)
-		}
+		enrichRxSock = enrichrunner.NewDualRingbufSocket(ulSock, dlSock)
+		txUplink := enrichrunner.NewUplinkReinjectSocket(dp.Program(), dp.S5UIfindex())
+		txDownlink := enrichrunner.NewDownlinkReinjectSocket(dp.ReinjectTXProgram(), dp.S5UIfindex())
 		fars := enrichrunner.NewSessionFARLookup(pfcpSessionSource{srv: pfcpSrv})
-		enrichRunner := enrichrunner.New(enrichRxSock, enrichTxSock, fars, logger.Logger)
+		enrichRunner := enrichrunner.New(enrichRxSock, txUplink, txDownlink, fars, logger.Logger)
 		go func() {
 			if err := enrichRunner.Run(ctx); err != nil && ctx.Err() == nil {
 				logger.Error("UPF: header enrichment runner stopped unexpectedly", "error", err)
 			}
 		}()
-		logger.Info("UPF: header enrichment runtime started",
-			"access_interface", cfg.Enrichment.AccessInterface, "queue_id", cfg.Enrichment.QueueID,
-			"loopback_local", cfg.Enrichment.LoopbackVethLocal, "loopback_peer", cfg.Enrichment.LoopbackVethPeer)
+		logger.Info("UPF: header enrichment runtime started", "s5u_ifindex", dp.S5UIfindex())
+	}
+
+	// Audit C-4: HTTP redirect for rules whose FAR carries Redirect
+	// Information (TS 29.244 §5.4.7) — the OCS's Final-Unit-Action
+	// REDIRECT. Always on with the dataplane: the ring buffer only
+	// carries traffic once the SMF provisions such a FAR.
+	if dp != nil {
+		redirectRx, err := enrichrunner.NewRingbufSocket(dp.RedirectRingbuf())
+		if err != nil {
+			logger.Error("UPF: failed to open the redirect ring buffer", "error", err)
+			os.Exit(1)
+		}
+		redirectTx := enrichrunner.NewDownlinkReinjectSocket(dp.ReinjectTXProgram(), dp.S5UIfindex())
+		responder := redirect.New(redirectTargets{srv: pfcpSrv}, logger.Logger)
+		go func() {
+			<-ctx.Done()
+			_ = redirectRx.Close()
+		}()
+		go func() {
+			// Run returns only when the ring buffer reader fails or is
+			// closed at shutdown.
+			if err := responder.Run(redirectRx, redirectTx); ctx.Err() == nil {
+				logger.Error("UPF: HTTP redirect responder stopped unexpectedly", "error", err)
+			}
+		}()
 	}
 
 	logger.Info("VectorCore UPF ready",
 		"api", cfg.API.Listen,
 		"metrics", cfg.Metrics.Listen,
 		"pfcp", cfg.PFCP.Listen,
+		"gtpu", gtpuResponder.LocalAddr().String(),
 	)
 
 	<-ctx.Done()

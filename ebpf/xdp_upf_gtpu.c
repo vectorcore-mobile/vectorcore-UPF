@@ -29,6 +29,12 @@
  * the bucket/burst mechanics are this project's own implementation choice
  * (documented in docs/compliance/phase7-local-pcc-policy.md, not cited to
  * any 3GPP table per rule C16).
+ *
+ * Audit H-5: uplink G-PDUs with the S, PN or E flag set are decapsulated
+ * too (the optional fields and any known extension headers are skipped —
+ * see gtpu_hdr_len). Audit M-10: a FIB result of NO_NEIGH asks userspace
+ * to resolve the next hop (request_neigh), since nothing else would. See
+ * docs/compliance/h5-m10-gtpu-flags-neighbour-resolution.md.
  */
 
 #include <linux/bpf.h>
@@ -56,6 +62,34 @@
  * ACTION_FORWARD behavior — an enrichment-enabled APN's non-HTTP traffic
  * is never touched or slowed down by this path. */
 #define ACTION_ENRICH   3
+/* ACTION_REDIRECT (audit C-4): the rule's FAR is a quota-action FAR with
+ * Redirect Information (TS 29.244 §5.4.7, §5.2.2.2.1). The uplink TCP
+ * dest-port-80 traffic it matches is handed, still encapsulated, to
+ * upf_redirect_rb, where internal/upf/redirect answers it with an HTTP
+ * redirect; everything else on the rule is dropped. Never set on a
+ * downlink rule (internal/dataplane/bpf.planSession). */
+#define ACTION_REDIRECT 4
+
+/* UPF_MAX_FILTERS (audit C-4) bounds a rule's allow-list: the SDF-filtered
+ * PDRs that take precedence over it (struct upf_filter). An engineering
+ * limit matching internal/dataplane/bpf.MaxFilters, not a 3GPP value. */
+#define UPF_MAX_FILTERS 32
+
+/* ENRICH_REINJECT_SENTINEL: internal/upf/enrichrunner marks a frame it is
+ * handing back to the kernel via BPF_PROG_RUN(BPF_F_TEST_XDP_LIVE_FRAMES)
+ * (the "back into XDP" leg of the round trip through the userspace
+ * enrichment proxy) by setting ctx->rx_queue_index to this reserved value
+ * in the syscall's ctx_in (see xdp_md's rx_queue_index field) — a real
+ * NIC never produces this value (driver-assigned queue indices are always
+ * small, dense integers). This is ACTION_ENRICH's only signal that a
+ * frame already went through the proxy and must not be diverted a second
+ * time (it falls through to identical ACTION_FORWARD handling instead) —
+ * see the ACTION_ENRICH site in handle_uplink below. ctx->ingress_ifindex
+ * for that same re-injected frame is set to this UPF's real S5/S8-U
+ * ifindex (not a synthetic value), because it still feeds a real
+ * bpf_fib_lookup call for that frame — see internal/upf/enrichrunner's
+ * re-injection doc comment for the full reasoning. */
+#define ENRICH_REINJECT_SENTINEL 0xFFFFFFFFu
 
 /* Stage E Phase 13b: this project's own dataplane family tags, matching
  * the well-known POSIX AF_INET/AF_INET6 values (2/10) — not exposed by
@@ -69,7 +103,7 @@
 #define UPF_AF_INET  2
 #define UPF_AF_INET6 10
 
-#define GTP_HDR_LEN     8u   /* mandatory 8-byte GTP-U header, S/E/PN=0 only (see below) */
+#define GTP_HDR_LEN     8u   /* mandatory part of the GTP-U header; the only form this UPF sends */
 #define OUTER_HDR_LEN   (ETH_HLEN + (int)sizeof(struct iphdr) + (int)sizeof(struct udphdr) + (int)GTP_HDR_LEN)
 
 struct upf_ul_key {
@@ -77,22 +111,41 @@ struct upf_ul_key {
 };
 
 /*
- * QER-derived fields (Stage B Phase 7), same shape reused on both
- * upf_ul_value and upf_dl_value: gate_open governs the QER's Gate Status
- * (TS 29.244 §8.2.7); dscp_enabled/dscp_value is per-rule Transport Level
- * Marking / QCI-driven marking (§8.2.12, and UPF-local inner marking with
- * no wire IE — see the file header comment); mbr_kbps is the QER's MBR
- * (§8.2.8) with mbr_kbps=0 meaning no MBR enforcement (unlimited); the
- * tb_* fields are this rule's own token-bucket policer state, refilled
- * and drained by refill_and_take (not part of the PFCP-signaled QER
- * value itself).
+ * QER-derived fields (Stage B Phase 7), same shape reused on upf_ul_value,
+ * upf_dl_value and upf_filter: gate_open governs the Gate Status of every
+ * QER associated with the rule's PDR (TS 29.244 §8.2.7 — closed if any of
+ * them is closed for this direction); dscp_enabled/dscp_value is per-rule
+ * Transport Level Marking / QCI-driven marking (§8.2.12, and UPF-local
+ * inner marking with no wire IE — see the file header comment).
+ *
+ * Audit M-3/M-15: the MBR policer is no longer stored here. TS 29.244
+ * §5.4.4 associates one QER "to all the PDRs" it applies to (the APN-AMBR
+ * QER to every non-GBR PDR of the PDN connection, a bearer QER to every
+ * PDR of the bearer), so its token bucket must be shared by every map
+ * entry compiled from those PDRs — an IPv4v6 session's two downlink
+ * entries, a bearer's several SDF-filter entries. qer_slot[] names the
+ * shared buckets in upf_qer_map (0 = none); a PDR may reference up to
+ * UPF_MAX_QERS QERs with an MBR (Table 7.5.2.2-1: "Several IEs within the
+ * same IE type may be present to represent a list of QERs").
  */
+#define UPF_MAX_QERS 2
+
 struct upf_qer_state {
     __u8   gate_open;
     __u8   dscp_enabled;
     __u8   dscp_value;   /* 0-63 */
     __u8   _pad;
-    __u32  mbr_kbps;      /* 0 = unlimited */
+    __u32  qer_slot[UPF_MAX_QERS];
+};
+
+/*
+ * upf_qer_bucket is one QER's MBR (§8.2.8, kbps; 0 = unlimited) for one
+ * direction and its token-bucket policer state, refilled and drained by
+ * qer_take (the tb_* fields are not part of the PFCP-signaled QER value).
+ */
+struct upf_qer_bucket {
+    __u32  mbr_kbps;
+    __u32  _pad;
     __u64  tb_tokens;     /* bytes currently available */
     __u64  tb_last_ns;    /* bpf_ktime_get_ns() at last refill */
 };
@@ -117,6 +170,8 @@ struct upf_ul_value {
     __u8  ue_ip6[16];     /* expected inner IPv6 source, network byte order (valid if has_ip6) */
     __u32 counter_id;
     struct upf_qer_state qer;
+    __u32 filter_set;     /* audit C-4: upf_filter_map set checked before action */
+    __u32 n_filters;      /* 0 = no allow-list */
 };
 
 /*
@@ -125,10 +180,11 @@ struct upf_ul_value {
  * can exist for the same UE IP — one per bearer. remote_port/protocol=0
  * is the default bearer's catch-all entry (no TFT — matches TS 24.008's
  * "create new TFT" not being present on the default bearer at all); a
- * dedicated bearer's entry carries the single-packet-filter TFT's
- * protocol/remote-port values (internal/gtpv2/tft — this project's
- * documented scope cut: exactly one component pair, not a general
- * classifier). handle_downlink below does a specific-then-wildcard
+ * dedicated bearer's downlink packet filter whose SDF Filter is exactly a
+ * protocol and one remote port gets its own entry keyed on them; any other
+ * filter (addresses, port ranges, local ports — audit M-15's general TFT
+ * filters) is an allow-list entry (upf_filter_map) of the rules it
+ * out-ranks (internal/dataplane/bpf.planSession). handle_downlink below does a specific-then-wildcard
  * two-stage lookup, since a plain BPF_MAP_TYPE_HASH has no wildcard/LPM
  * matching of its own.
  */
@@ -150,6 +206,50 @@ struct upf_dl_value {
     __u8   inner_dscp_enabled;
     __u8   inner_dscp_value;       /* 0-63 */
     __u8   _pad2[2];
+    __u32  filter_set;             /* audit C-4: see upf_ul_value */
+    __u32  n_filters;
+};
+
+/*
+ * Audit C-4: allow-list filters. A rule (upf_ul_value/upf_dl_value) with
+ * n_filters > 0 first checks the packet against entries 0..n_filters-1 of
+ * its filter set, in order; the first match decides (RFC 6733 §4.3:
+ * "Rules for the appropriate direction are evaluated in order, with the
+ * first matched rule terminating the evaluation"). A match with
+ * ACTION_FORWARD forwards the packet under the filter's own counter (and,
+ * downlink, toward the filter's own GTP-U peer); ACTION_DROP drops it.
+ * No match falls through to the rule's own action. Each entry is the BPF
+ * projection of one PFCP PDR whose PDI carries an SDF Filter and whose
+ * precedence beats the rule's PDR (internal/dataplane/bpf.planSession) —
+ * PFCP stays authoritative (rule C21).
+ *
+ * The match fields are in remote/local terms (TS 29.212 §5.4.2: the Flow
+ * Description's "source" is the remote end, "destination" the UE), so
+ * the same entry shape serves both directions: uplink remote = inner
+ * destination, downlink remote = inner source.
+ */
+struct upf_filter_key {
+    __u32 set_id;
+    __u32 idx;
+};
+
+struct upf_filter {
+    __u8   family;        /* 0 = any address; UPF_AF_INET or UPF_AF_INET6 */
+    __u8   prefix_len;
+    __u8   proto;         /* 0 = any ("ip") */
+    __u8   action;        /* ACTION_FORWARD or ACTION_DROP */
+    __u16  rport_lo;      /* host byte order; 0-65535 = any */
+    __u16  rport_hi;
+    __u16  lport_lo;
+    __u16  lport_hi;
+    __u8   raddr[16];     /* network byte order; IPv4 in raddr[0..3] */
+    __u32  counter_id;
+    __be32 teid_be;       /* downlink: GTP-U TEID toward the access peer */
+    __be32 peer_ip;       /* downlink: access peer address (outer dst) */
+    /* audit M-15: the filter PDR's own QERs and marking (a dedicated
+     * bearer's SDF filter is policed by its bearer's QER, not by the rule
+     * it is listed on); also its inner DSCP on downlink. */
+    struct upf_qer_state qer;
 };
 
 /*
@@ -177,19 +277,6 @@ struct upf_config {
     __u8 dscp_enabled;
     __u8 dscp_value;        /* 0-63, applied to the outer IP header on encap */
     __u8 _pad;
-    /* enrich_loopback_ifindex (Stage F Phase 14b): the kernel ifindex of
-     * the veth peer internal/upf/enrichrunner re-injects enriched frames
-     * on, or 0 if the enrichment proxy is not configured. ACTION_ENRICH
-     * must never redirect traffic ingressing on this ifindex — that
-     * traffic is already enriched (the proxy's own output, looping back
-     * through this same program so it gets identical FIB/DSCP/counter
-     * treatment to any other uplink flow, see the ACTION_ENRICH site
-     * below) — redirecting it again would loop forever. This is the only
-     * signal that distinguishes "fresh access-side traffic" from
-     * "already-enriched, re-injected traffic" for a given TEID, since
-     * both carry the exact same TEID and both match the exact same
-     * upf_ul_map rule. */
-    __u32 enrich_loopback_ifindex;
 };
 
 struct {
@@ -216,6 +303,22 @@ struct {
 } upf_dl6_map SEC(".maps");
 
 struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __type(key, struct upf_filter_key);
+    __type(value, struct upf_filter);
+    __uint(max_entries, 65536);
+} upf_filter_map SEC(".maps");
+
+/* Audit M-3/M-15: shared QER buckets, keyed by the slot the compiler
+ * allocates per (PFCP session, QER, direction). */
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __type(key, __u32);
+    __type(value, struct upf_qer_bucket);
+    __uint(max_entries, 65536);
+} upf_qer_map SEC(".maps");
+
+struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_HASH);
     __type(key, __u32);
     __type(value, struct upf_rule_stats);
@@ -229,27 +332,93 @@ struct {
     __uint(max_entries, 1);
 } upf_config_map SEC(".maps");
 
-/* upf_enrich_xsks_map (Stage F Phase 14): an AF_XDP socket map, one entry
- * per RX queue — the canonical AF_XDP redirect pattern (redirect keyed by
- * ctx->rx_queue_index, matching a userspace proxy that has bound an
- * AF_XDP socket to that same queue via XDP_REDIRECT's XSKMAP convention).
- * DEFERRED (see docs/compliance/phase14-header-enrichment.md): the
- * userspace proxy component that would actually open, bind, and service
- * an AF_XDP socket on the other end of this map is not implemented this
- * phase — this sandbox cannot create or exercise a real AF_XDP socket at
- * all (a strictly harder kernel-capability requirement than the plain XDP
- * loading this sandbox already cannot do, see
- * docs/compliance/phase4-xdp-ebpf-dataplane.md). This map and the
- * ACTION_ENRICH redirect path below are real, compileable C (verified via
- * clang+bpf2go, same standard Phase 13b established) but are unreachable
- * in practice until Phase 14b's proxy exists and populates this map.
+/* upf_enrich_ul_rb / upf_enrich_dl_rb (header-enrichment transport
+ * redesign, superseding Stage F Phase 14b/14c's AF_XDP+veth mechanism —
+ * see docs/compliance/header-enrichment-ringbuf-live-frames.md): ring
+ * buffers, not sockets bound to any interface. handle_uplink hands a
+ * still-GTP-U-encapsulated ACTION_ENRICH frame to upf_enrich_ul_rb
+ * *before* decapsulation (same point Phase 14 always redirected at);
+ * handle_downlink hands a fully-encapsulated, already FIB/DSCP/counter-
+ * processed frame to upf_enrich_dl_rb at the very end (same point Phase
+ * 14c always redirected at). internal/upf/enrichrunner reads both via
+ * cilium/ebpf's ringbuf.Reader, edits the frame, and hands the result
+ * back to the kernel via BPF_PROG_RUN(BPF_F_TEST_XDP_LIVE_FRAMES) rather
+ * than writing it to any device — see that package's doc comment. Sized
+ * 256KiB: this path only ever carries the low-volume TCP/port-80 subset
+ * of an enrichment-enabled APN's traffic (see ACTION_ENRICH's own doc
+ * comment), not the bulk GTP-U dataplane.
  */
 struct {
-    __uint(type, BPF_MAP_TYPE_XSKMAP);
-    __type(key, __u32);
-    __type(value, __u32);
-    __uint(max_entries, 64);
-} upf_enrich_xsks_map SEC(".maps");
+    __uint(type, BPF_MAP_TYPE_RINGBUF);
+    __uint(max_entries, 262144);
+} upf_enrich_ul_rb SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_RINGBUF);
+    __uint(max_entries, 262144);
+} upf_enrich_dl_rb SEC(".maps");
+
+/* ENRICH_MAX_FRAME_LEN / struct enrich_frame: the verifier rejects
+ * bpf_ringbuf_output(map, data, len, 0) when data is a raw XDP packet
+ * pointer ("helper access to the packet is not allowed" — PTR_TO_PACKET
+ * is not accepted as a generic ARG_PTR_TO_MEM helper argument). The
+ * kernel-sanctioned way to move packet bytes into a ring buffer record
+ * is bpf_ringbuf_reserve() a normal (non-packet) buffer of a fixed,
+ * compile-time-known size, then bpf_xdp_load_bytes() (added in the same
+ * 5.18 kernel series as BPF_F_TEST_XDP_LIVE_FRAMES, so no new kernel
+ * version floor) to copy from the packet into it, then submit. 2048
+ * covers a GTP-U-encapsulated 1500-byte-MTU frame with headroom; the
+ * ring buffer's real length field (not the fixed record size) tells
+ * internal/upf/enrichrunner how many of those bytes are the real frame.
+ */
+#define ENRICH_MAX_FRAME_LEN 2048
+
+struct enrich_frame {
+    __u32 len;
+    __u8 data[ENRICH_MAX_FRAME_LEN];
+};
+
+/* upf_redirect_rb (audit C-4): uplink ACTION_REDIRECT TCP/80 frames, still
+ * GTP-U encapsulated, for internal/upf/redirect. Same record layout as
+ * the enrichment ring buffers (struct enrich_frame). Only HTTP requests
+ * of subscribers whose final units are used up land here. */
+struct {
+    __uint(type, BPF_MAP_TYPE_RINGBUF);
+    __uint(max_entries, 262144);
+} upf_redirect_rb SEC(".maps");
+
+/* Audit M-10: next-hop neighbour resolution requests. bpf_fib_lookup only
+ * reads the kernel's neighbour table; it never starts ARP/ND itself. When
+ * a next hop has no valid entry (BPF_FIB_LKUP_RET_NO_NEIGH) the packet is
+ * dropped and the next hop is reported here; internal/upf/neigh asks the
+ * kernel to resolve it (RTM_NEWNEIGH with NTF_USE), and later packets
+ * take the fast path again. upf_neigh_last rate-limits the reports to one
+ * per next hop per NEIGH_REQ_INTERVAL_NS, so a flood of packets toward an
+ * unresolved next hop produces a handful of ring buffer records, not one
+ * per packet. struct upf_neigh_req is the record layout
+ * internal/upf/neigh decodes (24 bytes, host byte order ifindex). */
+struct upf_neigh_req {
+    __u32 ifindex;   /* egress device from the FIB lookup */
+    __u8  family;    /* UPF_AF_INET or UPF_AF_INET6 */
+    __u8  _pad[3];
+    __u8  addr[16];  /* next hop, network byte order; IPv4 in addr[0..3] */
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_RINGBUF);
+    __uint(max_entries, 64 * 1024); /* a multiple of the page size on 4K and 64K page kernels */
+} upf_neigh_rb SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __type(key, struct upf_neigh_req);
+    __type(value, __u64); /* bpf_ktime_get_ns() of the last report */
+    __uint(max_entries, 1024);
+} upf_neigh_last SEC(".maps");
+
+/* NEIGH_REQ_INTERVAL_NS is this project's own rate-limit choice, not a
+ * 3GPP value (rule C16 does not apply). */
+#define NEIGH_REQ_INTERVAL_NS 1000000000ULL
 
 static __always_inline struct upf_config *get_config(void)
 {
@@ -272,21 +441,16 @@ static __always_inline void bump_stats(__u32 counter_id, __u64 len)
 #define TB_BURST_MS 100u
 
 /*
- * qer_allow: Gate Status + MBR token-bucket check for one QER-governed
- * rule. Mutates q in place (token bucket state lives in the same HASH map
- * value the rule itself is stored in — no separate allocator/map needed).
- * Concurrent packets for the same rule on different CPUs can race on this
- * update (lost token accounting), which makes the bucket an approximation
- * under concurrent load, not an exact per-rule rate limiter — an accepted
- * engineering tradeoff for a first policing implementation, not a
- * correctness bug in the PFCP/QER model itself (the QER's MBR value is
- * still applied; only the fairness of concurrent enforcement is
- * approximate).
+ * qer_take: MBR token-bucket check for one shared QER bucket. Mutates q
+ * in place (the bucket lives in upf_qer_map). Concurrent packets on
+ * different CPUs can race on this update (lost token accounting), which
+ * makes the bucket an approximation under concurrent load, not an exact
+ * rate limiter — an accepted engineering tradeoff, not a correctness bug
+ * in the PFCP/QER model itself (the QER's MBR value is still applied;
+ * only the fairness of concurrent enforcement is approximate).
  */
-static __always_inline int qer_allow(struct upf_qer_state *q, __u64 pkt_len)
+static __always_inline int qer_take(struct upf_qer_bucket *q, __u64 pkt_len)
 {
-    if (!q->gate_open)
-        return 0;
     if (q->mbr_kbps == 0)
         return 1; /* no MBR IE was set: unlimited */
 
@@ -313,6 +477,27 @@ static __always_inline int qer_allow(struct upf_qer_state *q, __u64 pkt_len)
         return 0;
     }
     q->tb_tokens = tokens - pkt_len;
+    return 1;
+}
+
+/*
+ * qer_allow: Gate Status, then every associated QER's MBR (audit
+ * M-3/M-15). A packet a later bucket refuses has already been taken from
+ * an earlier one — the same per-packet approximation as qer_take's.
+ */
+static __always_inline int qer_allow(const struct upf_qer_state *q, __u64 pkt_len)
+{
+    if (!q->gate_open)
+        return 0;
+#pragma unroll
+    for (int i = 0; i < UPF_MAX_QERS; i++) {
+        __u32 slot = q->qer_slot[i];
+        if (!slot)
+            continue;
+        struct upf_qer_bucket *b = bpf_map_lookup_elem(&upf_qer_map, &slot);
+        if (b && !qer_take(b, pkt_len))
+            return 0;
+    }
     return 1;
 }
 
@@ -358,6 +543,299 @@ static __always_inline int ip6_addr_eq(const __u8 *a, const __u8 *b)
 }
 
 /*
+ * request_neigh (audit M-10): report fib's next hop after a
+ * BPF_FIB_LKUP_RET_NO_NEIGH result. On that result the kernel has already
+ * written the egress device to fib->ifindex and, for a gateway route, the
+ * gateway to fib->ipv4_dst/ipv6_dst (both are set before the neighbour
+ * lookup; the ifindex output on NO_NEIGH has been guaranteed since Linux
+ * 5.10, below this program's 5.18 floor). For a directly connected
+ * destination ipv4_dst/ipv6_dst is unchanged, which is then the next hop.
+ */
+static __always_inline void request_neigh(const struct bpf_fib_lookup *fib)
+{
+    struct upf_neigh_req req = {};
+    req.ifindex = fib->ifindex;
+    req.family = fib->family;
+    if (fib->family == UPF_AF_INET6)
+        __builtin_memcpy(req.addr, fib->ipv6_dst, 16);
+    else
+        __builtin_memcpy(req.addr, &fib->ipv4_dst, 4);
+
+    __u64 now = bpf_ktime_get_ns();
+    __u64 *last = bpf_map_lookup_elem(&upf_neigh_last, &req);
+    if (last && now - *last < NEIGH_REQ_INTERVAL_NS)
+        return;
+    bpf_map_update_elem(&upf_neigh_last, &req, &now, BPF_ANY);
+    bpf_ringbuf_output(&upf_neigh_rb, &req, sizeof(req), 0);
+}
+
+/*
+ * Audit C-5 (Error Indication, TS 29.281 §7.3.1): with
+ * unknown_teid_drop set, an uplink G-PDU whose TEID has no installed rule
+ * is dropped here and never reaches internal/upf/gtpu's socket, which
+ * would otherwise answer it. So it is reported on upf_teid_rb instead,
+ * and userspace — after checking PFCP state, which is authoritative
+ * (rule C21) — returns the Error Indication. With unknown_teid_drop clear
+ * the G-PDU is passed to the stack and reaches the socket directly. A
+ * full ring buffer drops the report (load shedding under a flood).
+ */
+struct upf_teid_report {
+    __u32 teid;  /* host byte order, as upf_ul_key.teid */
+    __u32 saddr; /* outer IPv4 source, network byte order */
+    __u32 daddr; /* outer IPv4 destination, network byte order */
+};
+/* internal/upf/gtpu.ParseUnknownTEIDReport decodes exactly this layout. */
+_Static_assert(sizeof(struct upf_teid_report) == 12, "upf_teid_report layout");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_RINGBUF);
+    __uint(max_entries, 64 * 1024); /* page multiple, incl. 64 KiB pages */
+} upf_teid_rb SEC(".maps");
+
+/* gtpu_hdr_len results. */
+#define GTPU_HDR_OK    0  /* *hdr_len is the full header length */
+#define GTPU_HDR_PUNT  1  /* well formed, but needs the userspace slow path */
+#define GTPU_HDR_BAD   2  /* malformed: discard */
+
+/* GTP_EXT_WALK_MAX bounds the bpf_loop walk of the extension header chain.
+ * Every extension header is at least GTP_EXT_UNIT octets and the whole
+ * chain lies inside the 16-bit GTP-U Length field (§5.1), so no chain can
+ * have more than 0xFFFF / 4 < 16384 headers: the walk never stops early on
+ * a well-formed G-PDU. An engineering bound derived from the spec's field
+ * sizes, not a 3GPP value (rule C16 does not apply). bpf_loop (kernel
+ * 5.17) verifies the callback once, whatever the count. */
+#define GTP_EXT_WALK_MAX 16384
+/* GTP_INNER_OFF_MAX bounds the inner packet's offset so the verifier
+ * accepts data + inner_off plus the fixed header offsets read after it (it
+ * requires umax + offset <= MAX_PACKET_OFF, 0xFFFF). It never rejects a
+ * receivable frame: an XDP buffer without frags is at most one page minus
+ * headroom and skb_shared_info, below 0xFF00 even with 64 KiB pages. */
+#define GTP_INNER_OFF_MAX 0xFF00u
+
+/* gtp_ext_known: a type with bit 8 set that this receiver knows (see
+ * headers/gtpu.h). */
+static __always_inline int gtp_ext_known(__u8 t)
+{
+    return t == GTP_EXT_RAN_CONTAINER || t == GTP_EXT_LONG_PDCP_PDU_OLD ||
+           t == GTP_EXT_XW_RAN_CONTAINER || t == GTP_EXT_NR_RAN_CONTAINER ||
+           t == GTP_EXT_PDU_SESSION_CONT || t == GTP_EXT_PDCP_PDU_NUMBER;
+}
+
+/* gtp_ext_walk is the bpf_loop state for gtpu_hdr_len's chain walk. */
+struct gtp_ext_walk {
+    struct xdp_md *ctx;
+    __u32 off;    /* offset of the current extension header's length octet */
+    __u32 end;    /* gtp_off + GTP_HDR_LEN + Length: the header must end by here */
+    __u8 next;    /* type of the extension header at off */
+    __u8 result;  /* GTPU_HDR_* once the walk stops */
+};
+
+/* gtp_ext_step: one extension header per call (§5.2.1, Figure 5.2.1-1).
+ * Returns 1 to stop the walk with w->result set, 0 to continue. Bytes are
+ * read with bpf_xdp_load_bytes, which fails past the end of the frame, so
+ * the callback needs no packet pointers. */
+static long gtp_ext_step(__u64 index, void *arg)
+{
+    struct gtp_ext_walk *w = arg;
+    __u8 b;
+
+    if (w->next == GTP_EXT_NONE) {
+        w->result = GTPU_HDR_OK;
+        return 1;
+    }
+    if ((w->next & GTP_EXT_COMPREHENSION_REQ) && !gtp_ext_known(w->next)) {
+        w->result = GTPU_HDR_PUNT;
+        return 1;
+    }
+    w->result = GTPU_HDR_BAD; /* until this header is fully read */
+    if (w->off >= w->end || bpf_xdp_load_bytes(w->ctx, w->off, &b, 1))
+        return 1;
+    if (b == 0)
+        return 1; /* "n is a positive integer" */
+    __u32 n = (__u32)b * GTP_EXT_UNIT;
+    if (n > w->end - w->off)
+        return 1; /* runs past the Length field */
+    w->off += n;
+    if (bpf_xdp_load_bytes(w->ctx, w->off - 1, &b, 1))
+        return 1;
+    w->next = b; /* its Next Extension Header Type */
+    return 0;
+}
+
+/*
+ * gtpu_hdr_len (audit H-5): the full length of the GTP-U header at
+ * gtp_off, including the optional fields and any extension headers, per
+ * TS 29.281 §5.1/§5.2.1 (constants and quoted extracts in headers/gtpu.h).
+ * The caller has bounds-checked the 8-byte mandatory part.
+ *   - S, PN, E all clear: 8 bytes.
+ *   - any set: octets 9-12 are present (NOTE 4). The Sequence Number and
+ *     N-PDU Number are not used by this UPF. The Next Extension Header
+ *     Type is read only when E is set (NOTE 3).
+ *   - each extension header is skipped by its length, however many there
+ *     are, unless its type is unknown and marked comprehension-required
+ *     (bit 8). §5.2.1 then requires the receiver to "send a Supported
+ *     Extension Headers Notification to the originator of the GTP-PDU,
+ *     discard the message and log an error"; that needs userspace
+ *     (internal/upf/gtpu), so the frame is punted.
+ *   - malformed (truncated, an extension length of 0, or a header longer
+ *     than the GTP-U Length field, which per §5.1 counts the optional
+ *     fields and extension headers): GTPU_HDR_BAD.
+ * Packet pointers derived before a call to this function must be
+ * re-derived after it (it calls bpf_loop).
+ */
+static __always_inline int gtpu_hdr_len(struct xdp_md *ctx, void *data, void *data_end, __u32 gtp_off, __u32 *hdr_len)
+{
+    struct gtpuhdr *gtp = data + gtp_off;
+    __u8 flags = gtp->flags;
+    __u32 msg_len = bpf_ntohs(gtp->message_length);
+
+    if (!(flags & (GTP_E_FLAG | GTP_S_FLAG | GTP_PN_FLAG))) {
+        *hdr_len = GTP_HDR_LEN;
+        return GTPU_HDR_OK;
+    }
+    if (msg_len < GTP_OPT_LEN)
+        return GTPU_HDR_BAD;
+
+    __u8 *p = data + gtp_off + GTP_NEXT_EXT_TYPE_OFF;
+    if ((void *)(p + 1) > data_end)
+        return GTPU_HDR_BAD;
+    if (!(flags & GTP_E_FLAG)) {
+        *hdr_len = GTP_HDR_LEN + GTP_OPT_LEN;
+        return GTPU_HDR_OK;
+    }
+
+    struct gtp_ext_walk w = {
+        .ctx = ctx,
+        .off = gtp_off + GTP_HDR_LEN + GTP_OPT_LEN,
+        .end = gtp_off + GTP_HDR_LEN + msg_len,
+        .next = *p,
+        .result = GTPU_HDR_BAD, /* if the walk never runs */
+    };
+    bpf_loop(GTP_EXT_WALK_MAX, gtp_ext_step, &w, 0);
+    if (w.result != GTPU_HDR_OK)
+        return w.result;
+    *hdr_len = w.off - gtp_off;
+    return GTPU_HDR_OK;
+}
+
+/* pkt_meta (audit C-4): the fields an allow-list filter matches, in
+ * remote/local terms (see struct upf_filter). */
+struct pkt_meta {
+    __u8  family;
+    __u8  proto;
+    __u8  has_ports;   /* TCP/UDP/SCTP with the port octets present */
+    __u8  _pad;
+    __u16 rport;       /* host byte order */
+    __u16 lport;
+    __u8  raddr[16];
+};
+
+/* l4_has_ports: RFC 6733 §4.3 ports apply "With the TCP, UDP, and SCTP
+ * protocols" (IANA protocol numbers 6, 17, 132). */
+static __always_inline int l4_has_ports(__u8 proto)
+{
+    return proto == IPPROTO_TCP || proto == IPPROTO_UDP || proto == 132;
+}
+
+/* filter_walk is the bpf_loop state for match_filters. The packet's
+ * fields are copied in (not pointed to), so the callback reads only its
+ * own argument. */
+struct filter_walk {
+    struct pkt_meta m;
+    __u32 set_id;
+    __u32 n;
+    __s32 hit;
+};
+
+static __always_inline int prefix_match(const __u8 *a, const __u8 *b, __u8 bits)
+{
+#pragma unroll
+    for (int i = 0; i < 16; i++) {
+        if (bits >= 8) {
+            if (a[i] != b[i])
+                return 0;
+            bits -= 8;
+        } else if (bits > 0) {
+            __u8 mask = (__u8)(0xFF << (8 - bits));
+            if ((a[i] & mask) != (b[i] & mask))
+                return 0;
+            bits = 0;
+        }
+    }
+    return 1;
+}
+
+static long filter_step(__u64 index, void *arg)
+{
+    struct filter_walk *w = arg;
+    if (index >= w->n)
+        return 1;
+    struct upf_filter_key k = { .set_id = w->set_id, .idx = (__u32)index };
+    struct upf_filter *f = bpf_map_lookup_elem(&upf_filter_map, &k);
+    if (!f)
+        return 0;
+    struct pkt_meta *m = &w->m;
+    if (f->proto && f->proto != m->proto)
+        return 0;
+    if (f->rport_lo != 0 || f->rport_hi != 0xFFFF) {
+        if (!m->has_ports || m->rport < f->rport_lo || m->rport > f->rport_hi)
+            return 0;
+    }
+    if (f->lport_lo != 0 || f->lport_hi != 0xFFFF) {
+        if (!m->has_ports || m->lport < f->lport_lo || m->lport > f->lport_hi)
+            return 0;
+    }
+    if (f->family) {
+        if (f->family != m->family)
+            return 0;
+        if (!prefix_match(f->raddr, m->raddr, f->prefix_len))
+            return 0;
+    }
+    w->hit = (__s32)index;
+    return 1;
+}
+
+/* match_filters returns the first matching filter of set_id, or NULL.
+ * Packet pointers must be re-derived after it (it calls bpf_loop). */
+static __always_inline struct upf_filter *match_filters(__u32 set_id, __u32 n, struct pkt_meta *m)
+{
+    if (n == 0)
+        return NULL;
+    if (n > UPF_MAX_FILTERS)
+        n = UPF_MAX_FILTERS;
+    struct filter_walk w = { .m = *m, .set_id = set_id, .n = n, .hit = -1 };
+    bpf_loop(UPF_MAX_FILTERS, filter_step, &w, 0);
+    if (w.hit < 0)
+        return NULL;
+    struct upf_filter_key k = { .set_id = set_id, .idx = (__u32)w.hit };
+    return bpf_map_lookup_elem(&upf_filter_map, &k);
+}
+
+/* frame_to_ringbuf copies the whole frame (up to ENRICH_MAX_FRAME_LEN)
+ * into rb. Returns 1 if submitted. See the uplink ACTION_ENRICH site for
+ * why barrier_var() is needed before bpf_xdp_load_bytes. */
+static __always_inline int frame_to_ringbuf(struct xdp_md *ctx, void *rb)
+{
+    __u64 len = (__u64)ctx->data_end - (__u64)ctx->data;
+    __u32 copy_len = len > ENRICH_MAX_FRAME_LEN ? ENRICH_MAX_FRAME_LEN : (__u32)len;
+    barrier_var(copy_len);
+    if (copy_len < 1)
+        copy_len = 1;
+    if (copy_len > ENRICH_MAX_FRAME_LEN)
+        copy_len = ENRICH_MAX_FRAME_LEN;
+    struct enrich_frame *rec = bpf_ringbuf_reserve(rb, sizeof(*rec), 0);
+    if (!rec)
+        return 0;
+    if (bpf_xdp_load_bytes(ctx, 0, rec->data, copy_len) != 0) {
+        bpf_ringbuf_discard(rec, 0);
+        return 0;
+    }
+    rec->len = copy_len;
+    bpf_ringbuf_submit(rec, 0);
+    return 1;
+}
+
+/*
  * handle_uplink: parses a candidate GTP-U G-PDU arriving from the S5/S8-U
  * side. Returns XDP_PASS if the frame is not a fast-pathable G-PDU (so the
  * caller falls through to the downlink check / normal stack), otherwise
@@ -398,63 +876,82 @@ static __always_inline int handle_uplink(struct xdp_md *ctx, int *handled)
         return XDP_PASS;
     if (gtp->message_type != GTPU_G_PDU)
         return XDP_PASS;
-    /* S/E/PN would extend the header past the 8-byte mandatory form (TS
-     * 29.281 §5.1 NOTE 4); handling that variable-length optional-field
-     * group is out of scope for this phase's fast path (see
-     * docs/compliance/phase4-xdp-ebpf-dataplane.md) — punt to the normal
-     * stack rather than mis-decapsulate. */
-    if (flags & (GTP_E_FLAG | GTP_S_FLAG | GTP_PN_FLAG))
-        return XDP_PASS;
 
-    /* This is a fast-pathable G-PDU: every return from here on is final. */
+    /* A G-PDU: every return from here on is final. */
     *handled = 1;
 
-    __u32 inner_off = ETH_HLEN + ip_hdr_len + sizeof(struct udphdr) + GTP_HDR_LEN;
+    /* Audit H-5: the header may carry the optional fields and extension
+     * headers (S/PN/E). gtpu_hdr_len returns its full length. */
+    __u32 gtp_off = ETH_HLEN + ip_hdr_len + sizeof(struct udphdr);
+    __u32 gtp_hdr_len = GTP_HDR_LEN;
+    int hr = gtpu_hdr_len(ctx, data, data_end, gtp_off, &gtp_hdr_len);
+    if (hr == GTPU_HDR_PUNT)
+        return XDP_PASS; /* to internal/upf/gtpu's slow path */
+    if (hr != GTPU_HDR_OK)
+        return XDP_DROP;
+
+    /* gtpu_hdr_len may have called bpf_loop: re-derive packet pointers. */
+    data = (void *)(long)ctx->data;
+    data_end = (void *)(long)ctx->data_end;
+    if (data + gtp_off + GTP_HDR_LEN > data_end)
+        return XDP_DROP;
+    gtp = data + gtp_off;
+
+    __u32 inner_off = gtp_off + gtp_hdr_len;
+    if (inner_off > GTP_INNER_OFF_MAX)
+        return XDP_DROP; /* unreachable for a receivable frame, see GTP_INNER_OFF_MAX */
     /* Minimal bound to safely peek the inner packet's IP version nibble
      * (Stage E Phase 13b — the T-PDU per TS 29.281 §7.2.1 can be IPv4 or
      * IPv6; version lives in the top nibble of the very first inner
      * byte in both). Family-specific full-header bounds are re-checked
      * below once the version is known. */
-    if (data + inner_off + 1 > data_end)
+    __u8 *inner = data + inner_off;
+    if ((void *)(inner + 1) > data_end)
         return XDP_PASS; /* truncated inner packet: safe fallback */
 
-    __u8 inner_ver = (*(__u8 *)(data + inner_off)) >> 4;
+    __u8 inner_ver = *inner >> 4;
 
     struct upf_ul_key key = { .teid = bpf_ntohl(gtp->teid) };
     struct upf_ul_value *val = bpf_map_lookup_elem(&upf_ul_map, &key);
     if (!val) {
+        /* header-enrichment transport redesign: a downlink-enrichment
+         * re-injected frame no longer reaches this function at all — it
+         * is re-injected via the dedicated xdp_reinject_tx program
+         * instead of xdp_upf_gtpu_func (see that program's doc comment
+         * and docs/compliance/header-enrichment-ringbuf-live-frames.md),
+         * so an unknown TEID here is always a genuine unknown-TEID case,
+         * governed by unknown_teid_drop alone. */
         struct upf_config *cfg = get_config();
-        /* Stage F Phase 14c: a downlink-enrichment re-injected frame
-         * (see handle_downlink's own comment) re-enters here on the
-         * enrichment loopback ifindex, GTP-U-shaped but carrying the
-         * SGW-U's own bearer TEID — which will never be a key in this
-         * UPF's own upf_ul_map (that map holds only TEIDs this UPF
-         * itself allocated for peers to send *to* it). Traffic on that
-         * specific ifindex must never be dropped for an "unknown TEID"
-         * regardless of the operator's unknown_teid_drop setting, or
-         * every re-injected downlink packet would be silently discarded
-         * whenever that config is enabled — XDP_PASS lets the kernel's
-         * normal IP stack route it via the destination address/MACs
-         * handle_downlink already resolved and wrote into the packet
-         * before redirecting it here. */
-        __u32 loopback_ifindex = cfg ? cfg->enrich_loopback_ifindex : 0;
-        if (loopback_ifindex != 0 && ctx->ingress_ifindex == loopback_ifindex)
-            return XDP_PASS;
-        if (cfg && cfg->unknown_teid_drop)
+        if (cfg && cfg->unknown_teid_drop) {
+            /* §7.3.1: "If the TEID of the incoming G-PDU is different
+             * from the value 'all zeros' the GTP-U node shall also return
+             * a GTP error indication" — userspace sends it. */
+            if (key.teid != 0) {
+                struct iphdr *oip = data + ETH_HLEN; /* in range: checked above */
+                struct upf_teid_report rep = {
+                    .teid = key.teid, .saddr = oip->saddr, .daddr = oip->daddr,
+                };
+                bpf_ringbuf_output(&upf_teid_rb, &rep, sizeof(rep), 0);
+            }
             return XDP_DROP;
+        }
         return XDP_PASS;
     }
-    if (val->action == ACTION_DROP)
+    /* Audit C-4: a DROP or REDIRECT rule may still forward the traffic its
+     * allow-list matches, so only a rule without filters drops here. */
+    if (val->action == ACTION_DROP && val->n_filters == 0)
         return XDP_DROP;
-    if (val->action != ACTION_FORWARD && val->action != ACTION_ENRICH)
+    if (val->action != ACTION_FORWARD && val->action != ACTION_ENRICH &&
+        val->action != ACTION_DROP && val->action != ACTION_REDIRECT)
         return XDP_PASS;
 
+    struct pkt_meta meta = {};
     int is_v6;
     if (inner_ver == 4) {
         is_v6 = 0;
-        if (data + inner_off + sizeof(struct iphdr) > data_end)
+        struct iphdr *inner_ip = (void *)inner;
+        if ((void *)(inner_ip + 1) > data_end)
             return XDP_PASS; /* truncated inner packet: safe fallback */
-        struct iphdr *inner_ip = data + inner_off;
         /* Anti-spoofing: the decapsulated packet's source IP must match
          * the UE IPv4 bound to this uplink TEID — and this bearer must
          * actually have an IPv4 address bound at all (a pure-IPv6
@@ -462,43 +959,40 @@ static __always_inline int handle_uplink(struct xdp_md *ctx, int *handled)
         if (!val->has_ip4 || inner_ip->saddr != val->ue_ip)
             return XDP_DROP;
 
-        /* Stage F Phase 14: ACTION_ENRICH only diverts TCP dest-port-80
-         * (cleartext HTTP) traffic to the enrichment proxy — everything
-         * else on the same rule (other ports, other protocols, IPv6 inner
-         * traffic entirely, per this phase's stated IPv4/HTTP-only scope)
-         * falls through to identical ACTION_FORWARD behavior below. The
-         * redirect happens on the still-encapsulated frame (before the
-         * GTP-U/IP/UDP headers are stripped) so the userspace proxy
-         * receives the same raw frame this fast path would otherwise
-         * decapsulate, and re-encapsulates it itself after inserting the
-         * configured header — see upf_enrich_xsks_map's doc comment for
-         * why this path is unreachable until Phase 14b's proxy exists. */
-        if (val->action == ACTION_ENRICH) {
-            struct upf_config *ecfg = get_config();
-            __u32 loopback_ifindex = ecfg ? ecfg->enrich_loopback_ifindex : 0;
-            /* Never re-divert traffic already re-injected by the proxy
-             * (see struct upf_config's enrich_loopback_ifindex doc
-             * comment) — it falls through to the identical
-             * ACTION_FORWARD handling below instead, exactly like any
-             * other uplink flow. */
-            if (loopback_ifindex == 0 || ctx->ingress_ifindex != loopback_ifindex) {
-                __u32 inner_ip_hdr_len = (__u32)inner_ip->ihl * 4;
-                if (inner_ip->protocol == IPPROTO_TCP &&
-                    data + inner_off + inner_ip_hdr_len + sizeof(struct tcphdr) <= data_end) {
-                    struct tcphdr *inner_tcp = (void *)inner_ip + inner_ip_hdr_len;
-                    if (inner_tcp->dest == bpf_htons(80))
-                        return bpf_redirect_map(&upf_enrich_xsks_map, ctx->rx_queue_index, XDP_PASS);
-                }
-                /* Not TCP/80: treat this rule as a plain forward for this packet. */
+        meta.family = UPF_AF_INET;
+        meta.proto = inner_ip->protocol;
+        __builtin_memcpy(meta.raddr, &inner_ip->daddr, 4);
+        /* Ports are read only from the first fragment (RFC 6733 §4.3:
+         * "Fragmented packets that have a non-zero offset ... will never
+         * match a rule that has one or more port specifications"). */
+        __u32 inner_ip_hdr_len = (__u32)inner_ip->ihl * 4;
+        if (l4_has_ports(meta.proto) && !(inner_ip->frag_off & bpf_htons(0x1FFF)) &&
+            inner_ip_hdr_len >= sizeof(struct iphdr) && inner_ip_hdr_len <= 60) {
+            __be16 *ports = (void *)inner_ip + inner_ip_hdr_len;
+            if ((void *)(ports + 2) <= data_end) {
+                meta.has_ports = 1;
+                meta.lport = bpf_ntohs(ports[0]);
+                meta.rport = bpf_ntohs(ports[1]);
             }
         }
     } else if (inner_ver == 6) {
         is_v6 = 1;
-        if (data + inner_off + sizeof(struct ipv6hdr) > data_end)
+        struct ipv6hdr *inner_ip6 = (void *)inner;
+        if ((void *)(inner_ip6 + 1) > data_end)
             return XDP_PASS; /* truncated inner packet: safe fallback */
-        struct ipv6hdr *inner_ip6 = data + inner_off;
         if (!val->has_ip6 || !ip6_addr_eq((__u8 *)&inner_ip6->saddr, val->ue_ip6))
             return XDP_DROP;
+        meta.family = UPF_AF_INET6;
+        meta.proto = inner_ip6->nexthdr;
+        __builtin_memcpy(meta.raddr, &inner_ip6->daddr, 16);
+        if (l4_has_ports(meta.proto)) {
+            __be16 *ports = (void *)(inner_ip6 + 1);
+            if ((void *)(ports + 2) <= data_end) {
+                meta.has_ports = 1;
+                meta.lport = bpf_ntohs(ports[0]);
+                meta.rport = bpf_ntohs(ports[1]);
+            }
+        }
     } else {
         /* Neither IPv4 nor IPv6 after a decapsulated G-PDU: not a shape
          * this fast path understands — fail safe, do not forward
@@ -507,10 +1001,72 @@ static __always_inline int handle_uplink(struct xdp_md *ctx, int *handled)
         return XDP_DROP;
     }
 
-    __u64 orig_len = (__u64)(data_end - data);
+    /* Audit C-4: the allow-list first, then the rule's own action. A
+     * matching filter brings its own PDR's QoS (audit M-15). */
+    __u8 action = val->action;
+    __u32 counter_id = val->counter_id;
+    struct upf_qer_state qos = val->qer;
+    if (val->n_filters) {
+        struct upf_filter *f = match_filters(val->filter_set, val->n_filters, &meta);
+        if (f) {
+            if (f->action != ACTION_FORWARD)
+                return XDP_DROP;
+            action = ACTION_FORWARD;
+            counter_id = f->counter_id;
+            qos = f->qer;
+        }
+    }
+    if (action == ACTION_DROP)
+        return XDP_DROP;
+    if (action == ACTION_REDIRECT) {
+        /* TS 29.244 §5.4.7: "For HTTP traffic redirection ... (to forward
+         * the HTTP response message with a status code indicating
+         * redirect)". Only cleartext HTTP (TCP/80) can be answered; the
+         * rest of the rule's traffic is dropped. */
+        if (meta.proto == IPPROTO_TCP && meta.has_ports && meta.rport == 80)
+            frame_to_ringbuf(ctx, &upf_redirect_rb);
+        return XDP_DROP;
+    }
+
+    /* Stage F Phase 14: ACTION_ENRICH only diverts TCP dest-port-80
+     * (cleartext HTTP) traffic to the enrichment proxy — everything else
+     * on the same rule (other ports, other protocols, IPv6 inner traffic
+     * entirely, per this phase's stated IPv4/HTTP-only scope) falls
+     * through to identical ACTION_FORWARD behavior below. The redirect
+     * happens on the still-encapsulated frame (before the GTP-U/IP/UDP
+     * headers are stripped) so the userspace proxy receives the same raw
+     * frame this fast path would otherwise decapsulate, and
+     * re-encapsulates it itself after inserting the configured header.
+     * internal/upf/enrichrunner parses only the 8-byte GTP-U header form,
+     * so a G-PDU with optional fields is forwarded unenriched, the same
+     * fail-open as a full ring buffer. A frame the proxy already
+     * processed and is handing back via BPF_PROG_RUN live-frame
+     * re-injection (ENRICH_REINJECT_SENTINEL) is never re-diverted. Ring
+     * buffer full or the copy failing: fail open, forward unenriched. */
+    if (action == ACTION_ENRICH && !is_v6 && gtp_hdr_len == GTP_HDR_LEN &&
+        ctx->rx_queue_index != ENRICH_REINJECT_SENTINEL &&
+        meta.proto == IPPROTO_TCP && meta.has_ports && meta.rport == 80) {
+        if (frame_to_ringbuf(ctx, &upf_enrich_ul_rb))
+            return XDP_DROP;
+    }
+
+    /* match_filters / frame_to_ringbuf may have called helpers that
+     * invalidate packet pointers: re-derive them. */
+    data = (void *)(long)ctx->data;
+    data_end = (void *)(long)ctx->data_end;
+    if (data + inner_off > data_end)
+        return XDP_DROP;
+
+    /* Audit H-6: usage counting and MBR policing are on the T-PDU (the
+     * subscriber's own IP packet, TS 29.281 §7.2.1 "the original packet")
+     * — the same quantity on uplink and downlink. Not the received frame:
+     * that would add this direction's Ethernet + outer IP/UDP/GTP-U
+     * overhead (inner_off bytes) to every URR Volume Measurement. The
+     * inner IP header bound check above guarantees inner_off < length. */
+    __u64 tpdu_len = (__u64)(data_end - data) - inner_off;
 
     /* QER: Gate Status + MBR policing (Stage B Phase 7) — family-agnostic. */
-    if (!qer_allow(&val->qer, orig_len))
+    if (!qer_allow(&qos, tpdu_len))
         return XDP_DROP;
 
     /* Strip everything through the GTP-U header (Eth+IP+UDP+GTPU), landing
@@ -540,8 +1096,8 @@ static __always_inline int handle_uplink(struct xdp_md *ctx, int *handled)
          * this is both "the packet's own marking" and this direction's
          * only marking point — see the file header comment. Applied
          * before the FIB lookup so routing sees the packet's final DSCP. */
-        if (val->qer.dscp_enabled)
-            apply_dscp(new_ip, val->qer.dscp_value);
+        if (qos.dscp_enabled)
+            apply_dscp(new_ip, qos.dscp_value);
 
         fib.family = UPF_AF_INET;
         fib.tos = new_ip->tos;
@@ -554,8 +1110,8 @@ static __always_inline int handle_uplink(struct xdp_md *ctx, int *handled)
             return XDP_DROP;
         struct ipv6hdr *new_ip6 = data + ETH_HLEN;
 
-        if (val->qer.dscp_enabled)
-            apply_dscp_v6(new_ip6, val->qer.dscp_value);
+        if (qos.dscp_enabled)
+            apply_dscp_v6(new_ip6, qos.dscp_value);
 
         fib.family = UPF_AF_INET6;
         fib.l4_protocol = new_ip6->nexthdr;
@@ -565,6 +1121,10 @@ static __always_inline int handle_uplink(struct xdp_md *ctx, int *handled)
     }
 
     long rc = bpf_fib_lookup(ctx, &fib, sizeof(fib), 0);
+    if (rc == BPF_FIB_LKUP_RET_NO_NEIGH) {
+        request_neigh(&fib); /* audit M-10 */
+        return XDP_DROP;
+    }
     if (rc != BPF_FIB_LKUP_RET_SUCCESS)
         return XDP_DROP; /* can't route the decapsulated packet safely */
     if (fib.ifindex == ctx->ingress_ifindex)
@@ -574,7 +1134,7 @@ static __always_inline int handle_uplink(struct xdp_md *ctx, int *handled)
     __builtin_memcpy(new_eth->h_dest, fib.dmac, ETH_ALEN);
     new_eth->h_proto = is_v6 ? bpf_htons(ETH_P_IPV6) : bpf_htons(ETH_P_IP);
 
-    bump_stats(val->counter_id, orig_len);
+    bump_stats(counter_id, tpdu_len);
     return bpf_redirect(fib.ifindex, 0);
 }
 
@@ -603,6 +1163,7 @@ static __always_inline int handle_downlink(struct xdp_md *ctx)
      * comment below), so this is only ever set true in the IPv4 branch. */
     int inner_is_v4_tcp = 0;
     struct upf_dl_value *val;
+    struct pkt_meta meta = {};
 
     if (eth->h_proto == bpf_htons(ETH_P_IP)) {
         is_v6 = 0;
@@ -614,6 +1175,18 @@ static __always_inline int handle_downlink(struct xdp_md *ctx)
         if (ip_hdr_len != sizeof(struct iphdr))
             return XDP_PASS;
         inner_is_v4_tcp = (ip->protocol == IPPROTO_TCP);
+
+        /* Audit C-4 allow-list match fields: remote = source. */
+        meta.family = UPF_AF_INET;
+        meta.proto = ip->protocol;
+        __builtin_memcpy(meta.raddr, &ip->saddr, 4);
+        if (l4_has_ports(meta.proto) && !(ip->frag_off & bpf_htons(0x1FFF)) &&
+            data + ETH_HLEN + sizeof(struct iphdr) + 4 <= data_end) {
+            __be16 *ports = data + ETH_HLEN + sizeof(struct iphdr);
+            meta.has_ports = 1;
+            meta.rport = bpf_ntohs(ports[0]);
+            meta.lport = bpf_ntohs(ports[1]);
+        }
 
         /*
          * TFT-driven classification (Stage B Phase 8): try the dedicated
@@ -653,6 +1226,16 @@ static __always_inline int handle_downlink(struct xdp_md *ctx)
          * L4; such a packet's UDP/TCP source-port read below would land
          * on the wrong bytes, but the two-stage lookup then simply
          * misses and falls through to XDP_PASS, never misroutes). */
+        meta.family = UPF_AF_INET6;
+        meta.proto = ip6->nexthdr;
+        __builtin_memcpy(meta.raddr, &ip6->saddr, 16);
+        if (l4_has_ports(meta.proto) && data + ETH_HLEN + sizeof(struct ipv6hdr) + 4 <= data_end) {
+            __be16 *ports = data + ETH_HLEN + sizeof(struct ipv6hdr);
+            meta.has_ports = 1;
+            meta.rport = bpf_ntohs(ports[0]);
+            meta.lport = bpf_ntohs(ports[1]);
+        }
+
         struct upf_dl6_key key6 = {};
         __builtin_memcpy(key6.ue_ip6, &ip6->daddr, 16);
         if (ip6->nexthdr == IPPROTO_UDP || ip6->nexthdr == IPPROTO_TCP) {
@@ -674,9 +1257,41 @@ static __always_inline int handle_downlink(struct xdp_md *ctx)
 
     if (!val)
         return XDP_PASS; /* not our subscriber: leave it alone */
-    if (val->action == ACTION_DROP)
+
+    /* Audit C-4: the allow-list first (a matching filter forwards toward
+     * its own GTP-U peer under its own counter), then the rule's action.
+     * ACTION_REDIRECT is uplink-only; a downlink rule never carries it,
+     * and would be dropped if it did. */
+    __u8 action = val->action;
+    __u32 counter_id = val->counter_id;
+    __be32 peer_teid = val->sgw_teid_be;
+    __be32 peer_ip = val->sgw_ip;
+    struct upf_qer_state qos = val->qer;
+    __u8 inner_dscp_enabled = val->inner_dscp_enabled;
+    __u8 inner_dscp_value = val->inner_dscp_value;
+    if (val->n_filters) {
+        struct upf_filter *f = match_filters(val->filter_set, val->n_filters, &meta);
+        if (f) {
+            if (f->action != ACTION_FORWARD)
+                return XDP_DROP;
+            action = ACTION_FORWARD;
+            counter_id = f->counter_id;
+            peer_teid = f->teid_be;
+            peer_ip = f->peer_ip;
+            /* Audit M-15: the filter PDR's own QERs and marking, inner
+             * marking included (the same FAR DSCP, as for a rule). */
+            qos = f->qer;
+            inner_dscp_enabled = f->qer.dscp_enabled;
+            inner_dscp_value = f->qer.dscp_value;
+        }
+        data = (void *)(long)ctx->data;
+        data_end = (void *)(long)ctx->data_end;
+        if (data + ETH_HLEN > data_end)
+            return XDP_DROP;
+    }
+    if (action == ACTION_DROP || action == ACTION_REDIRECT)
         return XDP_DROP;
-    if (val->action != ACTION_FORWARD && val->action != ACTION_ENRICH)
+    if (action != ACTION_FORWARD && action != ACTION_ENRICH)
         return XDP_PASS;
 
     /* Stage F Phase 14c: whether this frame is even eligible for the
@@ -684,13 +1299,24 @@ static __always_inline int handle_downlink(struct xdp_md *ctx)
      * later (after encapsulation, mirroring the frame shape the proxy
      * already parses). IPv6 downlink enrichment redirect is out of scope
      * this phase (see internal/dataplane/bpf.planSession's matching
-     * v4-only override), hence the inner_is_v4_tcp gate. */
-    int enrich_candidate = (val->action == ACTION_ENRICH) && inner_is_v4_tcp;
+     * v4-only override), hence the inner_is_v4_tcp gate. rx_queue_index
+     * != ENRICH_REINJECT_SENTINEL excludes a frame the proxy is itself
+     * re-injecting from being reclassified — see that constant's doc
+     * comment; in the current design downlink frames never actually
+     * re-enter this function (they are re-injected via the separate
+     * xdp_reinject_tx program, not xdp_upf_gtpu_func), but the guard is
+     * kept for defense in depth since both directions share one map's
+     * ACTION_ENRICH value. */
+    int enrich_candidate = (action == ACTION_ENRICH) && inner_is_v4_tcp &&
+                            ctx->rx_queue_index != ENRICH_REINJECT_SENTINEL;
 
-    __u64 orig_len = (__u64)(data_end - data);
+    /* Audit H-6: T-PDU length (the frame minus its Ethernet header —
+     * the IP header bound check above guarantees it is present), the same
+     * quantity the uplink path counts and polices. */
+    __u64 tpdu_len = (__u64)(data_end - data) - ETH_HLEN;
 
     /* QER: Gate Status + MBR policing (Stage B Phase 7). */
-    if (!qer_allow(&val->qer, orig_len))
+    if (!qer_allow(&qos, tpdu_len))
         return XDP_DROP;
 
     struct upf_config *cfg = get_config();
@@ -702,10 +1328,14 @@ static __always_inline int handle_downlink(struct xdp_md *ctx)
     fib.family = UPF_AF_INET;
     fib.l4_protocol = IPPROTO_UDP;
     fib.ipv4_src = val->local_ip;
-    fib.ipv4_dst = val->sgw_ip;
+    fib.ipv4_dst = peer_ip;
     fib.ifindex = ctx->ingress_ifindex;
 
     long rc = bpf_fib_lookup(ctx, &fib, sizeof(fib), 0);
+    if (rc == BPF_FIB_LKUP_RET_NO_NEIGH) {
+        request_neigh(&fib); /* audit M-10 */
+        return XDP_DROP;
+    }
     if (rc != BPF_FIB_LKUP_RET_SUCCESS)
         return XDP_DROP; /* can't reach the SGW-U: nothing safe to fall back to */
     if (fib.ifindex == ctx->ingress_ifindex)
@@ -737,8 +1367,8 @@ static __always_inline int handle_downlink(struct xdp_md *ctx)
      * flat/global fallback (Stage A Phase 4), so a session with no
      * QER-level marking configured keeps the old global behavior exactly. */
     __u8 tos = 0;
-    if (val->qer.dscp_enabled)
-        tos = (__u8)((val->qer.dscp_value & 0x3f) << 2);
+    if (qos.dscp_enabled)
+        tos = (__u8)((qos.dscp_value & 0x3f) << 2);
     else if (cfg && cfg->dscp_enabled)
         tos = (__u8)((cfg->dscp_value & 0x3f) << 2);
 
@@ -752,7 +1382,7 @@ static __always_inline int handle_downlink(struct xdp_md *ctx)
     new_ip->protocol = IPPROTO_UDP;
     new_ip->check = 0;
     new_ip->saddr = val->local_ip;
-    new_ip->daddr = val->sgw_ip;
+    new_ip->daddr = peer_ip;
     new_ip->check = ipv4_csum(new_ip, sizeof(struct iphdr));
 
     new_udp->source = bpf_htons(GTP_UDP_PORT);
@@ -763,7 +1393,7 @@ static __always_inline int handle_downlink(struct xdp_md *ctx)
     new_gtp->flags = GTP_VERSION_VAL | GTP_PT_FLAG;
     new_gtp->message_type = GTPU_G_PDU;
     new_gtp->message_length = bpf_htons((__u16)inner_len);
-    new_gtp->teid = val->sgw_teid_be;
+    new_gtp->teid = peer_teid;
 
     /* Inner (subscriber payload) marking (Stage B Phase 7): 3GPP defines
      * no Sxb wire IE for this — see the file header comment — it is
@@ -773,50 +1403,66 @@ static __always_inline int handle_downlink(struct xdp_md *ctx)
      * inner packet's own family (is_v6, determined at classification
      * time above) decides which header shape sits at OUTER_HDR_LEN —
      * the outer GTP-U transport is always IPv4 regardless. */
-    if (val->inner_dscp_enabled) {
+    if (inner_dscp_enabled) {
         if (!is_v6 && data + OUTER_HDR_LEN + (int)sizeof(struct iphdr) <= data_end) {
             struct iphdr *inner_ip = data + OUTER_HDR_LEN;
-            apply_dscp(inner_ip, val->inner_dscp_value);
+            apply_dscp(inner_ip, inner_dscp_value);
         } else if (is_v6 && data + OUTER_HDR_LEN + (int)sizeof(struct ipv6hdr) <= data_end) {
             struct ipv6hdr *inner_ip6 = data + OUTER_HDR_LEN;
-            apply_dscp_v6(inner_ip6, val->inner_dscp_value);
+            apply_dscp_v6(inner_ip6, inner_dscp_value);
         }
     }
 
-    /* Stage F Phase 14c: divert an ACTION_ENRICH session's TCP/port-80
-     * downlink traffic (the origin's responses/ACKs) to the same proxy
-     * that handled the uplink insertion, so it can adjust ACK numbers for
-     * the bytes it inserted (internal/upf/enrichrunner.Runner.
-     * handleDownlink). This happens *after* every step above (QER, FIB,
-     * DSCP marking, encapsulation) — unlike the uplink redirect, which
-     * happens before any of that — so this frame has already received
-     * identical treatment to any other downlink flow; only the final
-     * transmit is replaced. bump_stats runs here (not deferred to
-     * re-injection) because this frame does not return through
-     * handle_downlink a second time: the proxy re-injects it onto the
-     * enrichment loopback, where it presents as a GTP-U packet whose TEID
-     * (the SGW-U's own bearer TEID) will not match this UPF's upf_ul_map,
-     * so handle_uplink's own TEID-miss path (see its loopback-ifindex
-     * exception below) passes it straight to the kernel's normal routing
-     * — it never re-enters this function, so no double-count risk exists
-     * either way. */
+    /* Stage F Phase 14c (transport redesign): divert an ACTION_ENRICH
+     * session's TCP/port-80 downlink traffic (the origin's
+     * responses/ACKs) to the same proxy that handled the uplink
+     * insertion, so it can adjust ACK numbers for the bytes it inserted
+     * (internal/upf/enrichrunner.Runner.handleDownlink). This happens
+     * *after* every step above (QER, FIB, DSCP marking, encapsulation) —
+     * unlike the uplink redirect, which happens before any of that — so
+     * this frame has already received identical treatment to any other
+     * downlink flow; only the final transmit is replaced. bump_stats
+     * runs here (not deferred to re-injection) because this frame does
+     * not return through this program a second time at all: the proxy
+     * re-injects the ACK-adjusted frame via the separate xdp_reinject_tx
+     * program (a raw XDP_TX, see its own doc comment), never back
+     * through xdp_upf_gtpu_func — so there is no double-count risk. */
     if (enrich_candidate) {
-        struct upf_config *ecfg = get_config();
-        __u32 loopback_ifindex = ecfg ? ecfg->enrich_loopback_ifindex : 0;
-        if (loopback_ifindex != 0 &&
-            data + OUTER_HDR_LEN + (int)sizeof(struct iphdr) + (int)sizeof(struct tcphdr) <= data_end) {
+        if (data + OUTER_HDR_LEN + (int)sizeof(struct iphdr) + (int)sizeof(struct tcphdr) <= data_end) {
             struct tcphdr *inner_tcp = data + OUTER_HDR_LEN + sizeof(struct iphdr);
             if (inner_tcp->source == bpf_htons(80)) {
-                bump_stats(val->counter_id, orig_len);
-                return bpf_redirect_map(&upf_enrich_xsks_map, ctx->rx_queue_index, XDP_PASS);
+                __u64 len = (__u64)(data_end - data);
+                __u32 copy_len = len > ENRICH_MAX_FRAME_LEN ? ENRICH_MAX_FRAME_LEN : (__u32)len;
+                /* See the matching comment at the uplink ACTION_ENRICH
+                 * site: barrier_var() forces clang to stop treating
+                 * copy_len's nonzero-ness as provable, so the clamp
+                 * below survives into real bytecode as an actual
+                 * comparison instead of being dead-code-eliminated. */
+                barrier_var(copy_len);
+                if (copy_len < 1)
+                    copy_len = 1;
+                struct enrich_frame *rec = bpf_ringbuf_reserve(&upf_enrich_dl_rb, sizeof(*rec), 0);
+                if (rec) {
+                    if (bpf_xdp_load_bytes(ctx, 0, rec->data, copy_len) == 0) {
+                        rec->len = copy_len;
+                        bpf_ringbuf_submit(rec, 0);
+                        bump_stats(counter_id, tpdu_len);
+                        return XDP_DROP;
+                    }
+                    bpf_ringbuf_discard(rec, 0);
+                }
+                /* Ring buffer full/unavailable, or the load failed: fail
+                 * open — fall through to the identical plain-forward
+                 * transmit below rather than drop legitimate downlink
+                 * traffic. */
             }
         }
         /* Not actually TCP/80 (inner_is_v4_tcp only confirmed the
-         * protocol, not the port), or no loopback configured: fall
-         * through to the identical plain-forward transmit below. */
+         * protocol, not the port): fall through to the identical
+         * plain-forward transmit below. */
     }
 
-    bump_stats(val->counter_id, orig_len);
+    bump_stats(counter_id, tpdu_len);
     return bpf_redirect(fib.ifindex, 0);
 }
 
@@ -828,6 +1474,28 @@ int xdp_upf_gtpu_func(struct xdp_md *ctx)
     if (handled)
         return verdict;
     return handle_downlink(ctx);
+}
+
+/* xdp_reinject_tx (header-enrichment transport redesign): the downlink
+ * re-injection target. internal/upf/enrichrunner runs this program (not
+ * xdp_upf_gtpu_func) via BPF_PROG_RUN(BPF_F_TEST_XDP_LIVE_FRAMES) to
+ * transmit an ACK-adjusted downlink frame the first pass through
+ * handle_downlink already fully processed (QER, FIB, DSCP, GTP-U
+ * encapsulation, correct destination MAC) — nothing here needs
+ * reprocessing, only a raw transmit back out the interface named by the
+ * live-frame call's ctx_in.ingress_ifindex (XDP_TX transmits back out the
+ * interface a frame is considered to have arrived on — see the kernel's
+ * live-frame-mode documentation). This program is never attached to any
+ * real interface via link.AttachXDP; it only ever runs via BPF_PROG_RUN.
+ * Deliberately NOT used for the uplink direction: a proxy-modified HTTP
+ * request still needs xdp_upf_gtpu_func's real decap/FIB/QER/DSCP logic
+ * before it can be forwarded, which this trivial program does not
+ * provide (see ENRICH_REINJECT_SENTINEL's doc comment for that path).
+ */
+SEC("xdp")
+int xdp_reinject_tx(struct xdp_md *ctx)
+{
+    return XDP_TX;
 }
 
 char __license[] SEC("license") = "GPL";

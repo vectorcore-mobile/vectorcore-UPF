@@ -8,6 +8,8 @@
 // operator's local YAML said.
 package policy
 
+import "net/netip"
+
 // DynamicRule is one Gx-installed PCC rule (TS 29.212 Rel-15 §5.3.4
 // Charging-Rule-Definition), decoded from Diameter AVPs by
 // internal/smf/gx and expressed in this project's own units (kbps, not
@@ -45,45 +47,78 @@ type DynamicRule struct {
 	GBRULKbps uint64
 	GBRDLKbps uint64
 
-	// HasFilter/Protocol/RemotePort/Direction mirror
-	// DedicatedBearerRule's single-packet-filter scope cut, sourced from
-	// this rule's Flow-Information AVP(s) (TS 29.212 §5.3.53) — see
-	// internal/smf/gx's mapping.go doc comment for why only the first
-	// Flow-Information entry's Flow-Description is used.
-	HasFilter     bool
-	Protocol      uint8
-	HasRemotePort bool
-	RemotePort    uint16
-	Direction     uint8 // tft.Direction*
+	// Precedence is the rule's Precedence AVP (TS 29.212 §5.3.11: "A PCC
+	// rule with the Precedence AVP with lower value shall be applied
+	// before a PCC rule with the Precedence AVP with higher value"), when
+	// HasPrecedence.
+	HasPrecedence bool
+	Precedence    uint32
+
+	// Flows are the rule's service data flow filters, one per
+	// Flow-Information AVP (TS 29.212 §5.3.53) whose Flow-Description this
+	// project can express as a TFT packet filter (audit M-15; before it,
+	// only the first entry's protocol and one port were kept).
+	Flows []Flow
 }
 
-// NeedsDedicatedBearer reports whether r's QCI implies a GBR bearer (TS
-// 23.203 Table 6.1.7-A's Resource Type column, already local — see
-// qci.go) — the condition Stage C Phase 9 uses to decide whether a
-// Gx-installed rule should drive Stage B Phase 8's dedicated-bearer
-// creation rather than only shaping the existing default bearer's QER.
-func (r DynamicRule) NeedsDedicatedBearer() bool {
-	if !r.HasQoS || r.QCI == 0 {
-		return false
-	}
-	c, ok := LookupQCI(r.QCI)
+// Flow is one service data flow filter: TS 24.008 Table 10.5.162's
+// packet filter components, where "the term local refers to the MS and
+// the term remote refers to an external network entity". A zero port
+// range (Lo=Hi=0) is any port; an invalid Remote is any address.
+type Flow struct {
+	Direction   uint8 // tft.Direction*
+	HasProtocol bool
+	Protocol    uint8
+	Remote      netip.Prefix
+
+	RemotePortLo, RemotePortHi uint16
+	LocalPortLo, LocalPortHi   uint16
+}
+
+// BindingKey is what TS 23.203 §6.1.1.4 binds on: "The binding is created
+// between service data flow(s) and the IP-CAN bearer which have the same
+// QoS class identifier and ARP" (audit M-15).
+type BindingKey struct {
+	QCI          uint8
+	PL, PCI, PVI uint8
+}
+
+// Key returns r's binding key.
+func (r DynamicRule) Key() BindingKey {
+	return BindingKey{QCI: r.QCI, PL: r.PL, PCI: r.PCI, PVI: r.PVI}
+}
+
+// GBR reports whether k's QCI is a GBR QCI (TS 23.203 Table 6.1.7-A's
+// Resource Type column, see qci.go).
+func (k BindingKey) GBR() bool {
+	c, ok := LookupQCI(k.QCI)
 	return ok && c.GBR
 }
 
-// ToDedicatedBearerRule converts r into the same DedicatedBearerRule shape
-// Stage B Phase 8's static apn.PCC.DedicatedBearer already produces, so
-// internal/smf/gtpc's createDedicatedBearer can be reused verbatim for a
-// Gx-triggered dedicated bearer rather than duplicated. Caller must have
-// already checked NeedsDedicatedBearer.
-func (r DynamicRule) ToDedicatedBearerRule() *DedicatedBearerRule {
-	return &DedicatedBearerRule{
-		QCI: r.QCI, PCI: r.PCI, PVI: r.PVI, PL: r.PL,
-		GBRULKbps: r.GBRULKbps, GBRDLKbps: r.GBRDLKbps,
-		MBRULKbps: r.MBRULKbps, MBRDLKbps: r.MBRDLKbps,
-		HasProtocol:   r.HasFilter,
-		Protocol:      r.Protocol,
-		HasRemotePort: r.HasRemotePort,
-		RemotePort:    r.RemotePort,
-		Direction:     r.Direction,
+// Rule converts a local-policy dedicated bearer (an APN's
+// fallback_local_policy, used when Gx CCR-I fails) into the rule the
+// bearer binding function binds like a Gx one (audit M-15). Its single
+// filter is a protocol and/or one remote port.
+func (d *DedicatedBearerRule) Rule(name string) DynamicRule {
+	r := DynamicRule{
+		Name: name, HasQoS: true, QCI: d.QCI, PL: d.PL, PCI: d.PCI, PVI: d.PVI,
+		HasGBR: d.GBRULKbps != 0 || d.GBRDLKbps != 0, GBRULKbps: d.GBRULKbps, GBRDLKbps: d.GBRDLKbps,
+		MBRULKbps: d.MBRULKbps, MBRDLKbps: d.MBRDLKbps,
 	}
+	// "0 means use the GBR value" (DedicatedBearerRule's MBR doc comment).
+	if r.MBRULKbps == 0 {
+		r.MBRULKbps = d.GBRULKbps
+	}
+	if r.MBRDLKbps == 0 {
+		r.MBRDLKbps = d.GBRDLKbps
+	}
+	r.HasMBR = r.MBRULKbps != 0 || r.MBRDLKbps != 0
+	if d.HasProtocol || d.HasRemotePort {
+		f := Flow{Direction: d.Direction, HasProtocol: d.HasProtocol, Protocol: d.Protocol}
+		if d.HasRemotePort {
+			f.RemotePortLo, f.RemotePortHi = d.RemotePort, d.RemotePort
+		}
+		r.Flows = []Flow{f}
+	}
+	return r
 }

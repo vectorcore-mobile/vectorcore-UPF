@@ -5,12 +5,11 @@ smf:
     # Keep MCC/MNC quoted so leading zeroes are preserved.
     mcc: "311"
     mnc: "435"
-  # Directory for persisted runtime state (the GTPv2-C restart counter).
-  state_dir: "/var/lib/vectorcore-upf"
-  # Control-plane IP advertised in Sender F-TEID IEs on the GTPv2-C S5/S8-C
-  # access front-end (TS 29.274 §8.22) — the PGW S5/S8-C F-TEID (instance
-  # 1) in the Create Session Response.
-  control_plane_ip: "127.0.0.1"
+  # Directory holding the one file persisted across restarts: the GTPv2-C
+  # restart counter (internal/smf/recovery). Not session/subscriber state
+  # — SQLite session persistence was removed (see
+  # docs/compliance/persistence-removal.md).
+  recovery_state_dir: "/var/lib/vectorcore-upf"
 
 # GTPv2-C access front-end — ONE shared listener (internal/smf/gtpc)
 # serving every access type this SMF terminates: S5/S8-C (the role TS
@@ -23,14 +22,32 @@ gtpc:
   # s5c is the one shared socket's listen address/timers — the name is
   # kept for continuity with Stage A's config layout; it is no longer
   # S5/S8-C-specific (S2b/S2a traffic arrives here too, whenever enabled
-  # below).
+  # below). listen must be a specific, routable IP — never a wildcard
+  # (0.0.0.0) — this deployment should never bind more than one IP here
+  # anyway, and this same IP is what gets advertised to GTPv2-C peers in
+  # the Sender F-TEID IE (TS 29.274 §8.22); there is no separate
+  # "advertised" address to configure any more.
   s5c:
-    listen: "0.0.0.0:2123"
+    listen: "10.0.0.1:2123"
     timers:
       # T3-RESPONSE retransmission interval for an unanswered request, in seconds.
       t3_response_seconds: 3
       # Maximum retransmission count before a request is considered failed.
       n3_requests: 5
+  # GTPv2-C path management toward every SGW/ePDG/TWAN peer (TS 23.007
+  # §20). A peer heard from within echo_interval_seconds is not probed;
+  # otherwise it gets an Echo Request (at most every 60 s per path). A
+  # peer whose path stays down for max_path_failure_seconds has its PDN
+  # connections released (0: at once). Restart detection from the
+  # Recovery IE in peer messages is always on.
+  # NOTE: vectorcore-sgw does not answer Echo Requests on S5/S8-C (see
+  # docs/handoff/peer-project-issues.md SGW-5); keep its peer_health echo
+  # enabled (every 30 s by default) so it is always "heard" and never
+  # probed, or disable path management here.
+  path_management:
+    enabled: true
+    echo_interval_seconds: 60
+    max_path_failure_seconds: 120
   # S2b (Stage D Phase 11) — untrusted WLAN/VoWiFi access via an ePDG (TS
   # 23.402), accepted on the shared listener above when enabled.
   s2b:
@@ -39,6 +56,48 @@ gtpc:
   # accepted on the shared listener above when enabled.
   s2a:
     enabled: false
+  # Outer-packet DSCP marking for this GTP-C access front-end's own
+  # control-plane traffic. Nested here, not top-level — this is GTP-C-
+  # specific content, not a shared/general QoS namespace, matching how
+  # Diameter's own QoS marking correctly lives under diameter.qos below.
+  qos:
+    outer_marking:
+      gtpc:
+        enabled: false
+        dscp: 0
+
+# Named local-policy fallbacks (internal/smf/policy.FallbackPolicy),
+# applied only when an APN below references one via fallback_local_policy
+# AND that APN's Gx CCR-I fails — never a standing/always-on PCC source,
+# and never consulted at all while gx.enabled is false. Modeled in spirit
+# on RFC 4006 §5.7's Credit-Control-Failure-Handling AVP ("may be...
+# configured locally"), but this is not real CCFH AVP negotiation: CCFH
+# governs a mid-session failure after a PCRF-granted policy is already
+# running, whereas this only ever applies to an initial CCR-I that never
+# got a policy in the first place — see policy.FallbackPolicy's doc
+# comment for the full distinction and docs/compliance/
+# smf-local-policy-fallback-restructure.md for how this was decided.
+# Zero or more entries; a name with no APN referencing it is harmless
+# (validated for internal consistency, but otherwise inert).
+local_policy:
+  policy1:
+    ambr_kbps_ul: 50000
+    ambr_kbps_dl: 100000
+    # Dedicated-bearer trigger (Stage B Phase 8, internal/smf/policy).
+    # Optional — omit (or leave qci: 0) for a fallback policy that only
+    # caps AMBR. QCI 1 = Conversational Voice (GBR), matched by
+    # protocol/port only (this project's documented single-packet-filter
+    # TFT scope cut, internal/gtpv2/tft).
+    dedicated_bearer:
+      qci: 1
+      priority_level: 2
+      gbr_kbps_ul: 64
+      gbr_kbps_dl: 64
+      mbr_kbps_ul: 64
+      mbr_kbps_dl: 64
+      filter_protocol: 17 # UDP
+      filter_remote_port: 5060 # SIP
+      filter_direction: "bidirectional"
 
 # APN profiles. Per CLAUDE.md rule C2, the SMF (unlike the APN-agnostic
 # SGW) owns this configuration. A Create Session Request for an APN not
@@ -79,39 +138,26 @@ apns:
       - "2001:4860:4860::8888"
     pcscf_v6:
       - "2001:db8:45:ffff::10"
-    # Static local PCEF policy (Stage B Phase 7, internal/smf/policy) —
-    # SMF-local config only, never a PCRF. AMBR ceilings cap (not
-    # replace) whatever MBR the SGW/MME signaled, per TS 23.401 §4.7.3's
-    # "the PDN GW, based on local policy" clause. dscp_by_qci marks
-    # bearers using that QCI, both on the outer GTP-U header (TS 29.244
-    # §8.2.12) and, as UPF-local behavior, the inner subscriber packet —
-    # a QCI not listed gets no marking; there is no built-in default
-    # table (TS 23.401 §4.7.5's NOTE: static PCEF policy "is not subject
-    # to standardization").
-    pcc:
-      ambr_kbps_ul: 50000
-      ambr_kbps_dl: 100000
-      dscp_by_qci:
-        5: 46 # IMS Signalling -> EF
-        9: 0  # default bearer, non-privileged -> best effort
-      # Static dedicated-bearer trigger (Stage B Phase 8,
-      # internal/smf/policy). Optional — omit (or leave qci: 0) for an
-      # APN that never creates one. QCI 1 = Conversational Voice (GBR),
-      # matched by protocol/port only (this project's documented
-      # single-packet-filter TFT scope cut, internal/gtpv2/tft) — every
-      # session on this APN gets this dedicated bearer created
-      # immediately after its default bearer, driven purely by this
-      # static config, never by Gx/a PCRF.
-      dedicated_bearer:
-        qci: 1
-        priority_level: 2
-        gbr_kbps_ul: 64
-        gbr_kbps_dl: 64
-        mbr_kbps_ul: 64
-        mbr_kbps_dl: 64
-        filter_protocol: 17 # UDP
-        filter_remote_port: 5060 # SIP
-        filter_direction: "bidirectional"
+    # DSCP marking by QCI (TS 29.244 §8.2.12's Transport Level Marking, set
+    # on the outer GTP-U header, and, as UPF-local behavior, the inner
+    # subscriber packet) — always-on, independent of Gx/local_policy status
+    # below. A QCI not listed gets no marking; there is no built-in default
+    # table (TS 23.401 §4.7.5's NOTE: static PCEF policy "is not subject to
+    # standardization").
+    dscp_by_qci:
+      5: 46 # IMS Signalling -> EF
+      9: 0  # default bearer, non-privileged -> best effort
+    # fallback_local_policy: names an entry under the top-level
+    # local_policy: map (see below) to apply — AMBR ceiling and a
+    # dedicated-bearer trigger — if this APN's Gx CCR-I fails. Left unset
+    # here: this deployment's Gx is disabled (gx.enabled: false below,
+    # PCRF converged into the HSS — "if the Gx is down our HSS is down and
+    # we have bigger issues"), and fallback_local_policy requires
+    # gx.enabled: true (internal/config/smf.Config.validate() rejects it
+    # otherwise — there's no Gx to fail without one). Absent or "" both
+    # mean no fallback; see policy.FallbackPolicy's doc comment for the
+    # RFC 4006 §5.7 CCFH grounding this is modeled on in spirit.
+    # fallback_local_policy: "policy1"
     # PFCP usage-reporting (URR) config (Stage C Phase 10). When enabled,
     # the UPF tracks cumulative volume against this quota and reports back
     # via a PFCP Session Report when it's reached. initial_volume_quota_bytes
@@ -128,6 +174,16 @@ apns:
       # with no Gy/URR involved, or alongside it. Requires radius.enabled
       # (below) to also be true.
       radius_enabled: false
+      # Audit C-4: what a subscriber may still reach once the OCS's
+      # Final-Unit-Action REDIRECT or RESTRICT_ACCESS takes effect, after
+      # the OCS's own Restriction-Filter-Rules (RFC 4006 §5.6.3).
+      # IPFilterRule syntax (RFC 6733 §4.3); "in" = from the UE, "out" = to
+      # the UE, so list both directions. A REDIRECT portal given as an IP
+      # address is allowed automatically; a portal given by host name needs
+      # DNS here. Example:
+      #   - "permit in 17 from assigned to 198.51.100.53 53"
+      #   - "permit out 17 from 198.51.100.53 53 to assigned"
+      final_unit_allow_filters: []
     # S6b authorization (Stage D Phase 11 addendum, TS 29.273 §9.2.2.2.1)
     # for S2b (ePDG/VoWiFi) sessions on this APN only — meaningless for
     # S5/S8-C sessions. Requires s6b.enabled (below) to also be true.
@@ -156,12 +212,10 @@ pfcp:
     n1_requests: 5
   heartbeat:
     interval_seconds: 10
-
-qos:
-  outer_marking:
-    gtpc:
-      enabled: false
-      dscp: 0
+    # Keep sessions this long while the UPF does not answer Heartbeats,
+    # then release them (TS 23.007 §20.2.1). Keep it below the UPF's
+    # pfcp.heartbeat.cp_unreachable_seconds (60 by default).
+    max_path_failure_seconds: 30
 
 # Shared Diameter transport/peer configuration (Stage C Phase 9c,
 # internal/diameter/peer; unified across every Diameter application by the
@@ -216,11 +270,17 @@ gx:
   enabled: false
   destination_realm: "vectorcore.example"
   request_timeout_seconds: 5
-  # "reject": an unreachable/failed PCRF fails Create Session with
-  # Cause=System Failure, matching how an unreachable PFCP peer is
-  # already treated. "static": fall back to this APN's Stage B static
-  # apns[].pcc rules instead.
-  fallback: "reject"
+  # No global fallback knob here (unlike gy.fallback below): an
+  # unreachable/failed PCRF fails Create Session with Cause=System Failure
+  # by default, matching how an unreachable PFCP peer is already treated.
+  # This deployment's PCRF is converged into its HSS, so a
+  # Gx-unreachable condition means a much larger outage than this SMF
+  # should silently degrade past — a deliberate default, not an
+  # oversight. An operator who does want Cisco-StarOS-style local-policy
+  # fallback on Gx failure can opt in per-APN via
+  # apns[].fallback_local_policy, naming an entry under local_policy:
+  # above (off unless explicitly set — see that field's comment on the
+  # "internet" APN above).
 
 # Gy Diameter Online Charging application (Stage C Phase 10b,
 # internal/smf/gy) toward an OCS, reached via the same shared
@@ -242,6 +302,14 @@ gy:
   # Cause=System Failure. "static": fall back to this APN's
   # charging.initial_volume_quota_bytes instead.
   fallback: "reject"
+  # Audit C-4 (Final-Unit-Indication, RFC 4006 §5.6). TERMINATE, a denial,
+  # or no grant without a Final-Unit-Indication releases the PDN
+  # connection; REDIRECT / RESTRICT_ACCESS restrict it until the OCS grants
+  # again. filter_lists: named IPFilterRule lists an OCS's Filter-Id may
+  # reference. final_unit_validity_seconds: when to ask the OCS again
+  # during a restriction if its answer has no Validity-Time (0 = 300).
+  filter_lists: {}
+  final_unit_validity_seconds: 300
 
 # S6b Diameter AAA client (Stage D Phase 11, internal/smf/s6b, TS 29.273
 # §9.2.2.2) toward a 3GPP AAA Server, reached via the same shared

@@ -77,7 +77,7 @@ func TestRunner_DownlinkAckAdjustedWhenDeltaPending(t *testing.T) {
 
 	tx := &fakeTx{}
 	fars := &fakeFARs{byTEID: map[uint32][2]string{0x42: {"X-WAP-Network-Client-MSISDN", "15551234567"}}}
-	r := New(&fakeRx{frames: nil}, tx, fars, discardLogger())
+	r := New(&fakeRx{frames: nil}, tx, tx, fars, discardLogger())
 	r.handleFrame(upFrame)
 
 	enrichedLen := len(tx.written[0])
@@ -114,7 +114,7 @@ func TestRunner_DownlinkAckAdjustedWhenDeltaPending(t *testing.T) {
 func TestRunner_DownlinkForwardedUnmodifiedWhenNoDeltaPending(t *testing.T) {
 	dlFrame := buildDownlinkTestFrame(t, []byte("HTTP/1.1 200 OK\r\n\r\n"), 0x77, 80, 51000, 9000, 5000, 0)
 	tx := &fakeTx{}
-	r := New(&fakeRx{frames: nil}, tx, &fakeFARs{byTEID: map[uint32][2]string{}}, discardLogger())
+	r := New(&fakeRx{frames: nil}, tx, tx, &fakeFARs{byTEID: map[uint32][2]string{}}, discardLogger())
 	r.handleFrame(dlFrame)
 
 	if len(tx.written) != 1 || !bytes.Equal(tx.written[0], dlFrame) {
@@ -130,7 +130,7 @@ func TestRunner_DownlinkForwardedUnmodifiedWhenNoDeltaPending(t *testing.T) {
 func TestRunner_DownlinkNeverConsultsFARLookup(t *testing.T) {
 	dlFrame := buildDownlinkTestFrame(t, []byte("HTTP/1.1 200 OK\r\n\r\n"), 0x77, 80, 51000, 9000, 5000, 0)
 	tx := &fakeTx{}
-	r := New(&fakeRx{frames: nil}, tx, panicFARs{}, discardLogger())
+	r := New(&fakeRx{frames: nil}, tx, tx, panicFARs{}, discardLogger())
 	r.handleFrame(dlFrame) // must not panic
 	if len(tx.written) != 1 {
 		t.Fatalf("WriteFrame called %d times, want 1", len(tx.written))

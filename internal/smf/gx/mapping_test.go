@@ -1,6 +1,11 @@
 package gx
 
-import "testing"
+import (
+	"net/netip"
+	"testing"
+
+	"vectorcore-upf/internal/smf/policy"
+)
 
 func TestBpsToKbps(t *testing.T) {
 	cases := []struct {
@@ -21,84 +26,66 @@ func TestBpsToKbps(t *testing.T) {
 	}
 }
 
-// TestParseFlowDescription covers the recognized IPFilterRule subset
-// (TS 29.214 §5.4.2, referenced by TS 29.212 §5.3.53) — see
-// ParseFlowDescription's doc comment for the exact grammar handled.
-func TestParseFlowDescription(t *testing.T) {
+// TestFlowFromDescription (audit M-15): the remote end comes from "from"
+// on an "out" rule and from "to" on an "in" rule (RFC 6733 §4.3: "in" is
+// from the terminal, "out" is to the terminal); the UE ("assigned") side's
+// ports are local ports.
+func TestFlowFromDescription(t *testing.T) {
 	cases := []struct {
-		name         string
-		in           string
-		wantOK       bool
-		wantProto    uint8
-		wantHasProto bool
-		wantPort     uint16
-		wantHasPort  bool
+		in   string
+		want policy.Flow
+		bad  bool
 	}{
-		{
-			name: "udp with port", in: "permit out 17 from any to assigned 12345",
-			wantOK: true, wantProto: 17, wantHasProto: true, wantPort: 12345, wantHasPort: true,
-		},
-		{
-			name: "tcp with port range takes first", in: "permit out 6 from any to assigned 443-8443",
-			wantOK: true, wantProto: 6, wantHasProto: true, wantPort: 443, wantHasPort: true,
-		},
-		{
-			name: "ip wildcard protocol, no port", in: "permit out ip from any to assigned",
-			wantOK: true, wantHasProto: false, wantHasPort: false,
-		},
-		{
-			name: "inbound direction", in: "permit in 17 from any 5000 to assigned",
-			wantOK: true, wantProto: 17, wantHasProto: true, wantHasPort: false,
-		},
-		{name: "empty string", in: "", wantOK: false},
-		{name: "too short", in: "permit out 17 from any", wantOK: false},
-		{name: "missing from keyword", in: "permit out 17 to assigned 80", wantOK: false},
-		{name: "missing to keyword", in: "permit out 17 from any assigned 80", wantOK: false},
-		{name: "non-numeric protocol", in: "permit out foo from any to assigned 80", wantOK: false},
+		{in: "permit out 17 from any to assigned 12345",
+			want: policy.Flow{HasProtocol: true, Protocol: 17, LocalPortLo: 12345, LocalPortHi: 12345}},
+		{in: "permit out 17 from 198.51.100.7 5060 to assigned 40000-40010",
+			want: policy.Flow{HasProtocol: true, Protocol: 17, Remote: netip.MustParsePrefix("198.51.100.7/32"),
+				RemotePortLo: 5060, RemotePortHi: 5060, LocalPortLo: 40000, LocalPortHi: 40010}},
+		{in: "permit in 6 from assigned 1024-65535 to 2001:db8::/32 443",
+			want: policy.Flow{HasProtocol: true, Protocol: 6, Remote: netip.MustParsePrefix("2001:db8::/32"),
+				RemotePortLo: 443, RemotePortHi: 443, LocalPortLo: 1024, LocalPortHi: 65535}},
+		{in: "permit out ip from 10.1.2.0/24 to assigned",
+			want: policy.Flow{Remote: netip.MustParsePrefix("10.1.2.0/24")}},
+		{in: "permit out 17 from 10.1.2.3/24 to assigned", bad: true}, // host bits beyond the mask (ipfilter)
+		{in: "deny out 17 from any to assigned", bad: true},
+		{in: "permit out 17 from any 1,2 to assigned", bad: true},
+		{in: "permit out 17 from any to assigned 0", bad: true},
+		{in: "permit out 17 from any to assigned frag", bad: true},
+		{in: "garbage", bad: true},
 	}
 	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			proto, hasProto, port, hasPort, ok := ParseFlowDescription(c.in)
-			if ok != c.wantOK {
-				t.Fatalf("ok = %v, want %v", ok, c.wantOK)
+		got, err := FlowFromDescription(c.in)
+		if c.bad {
+			if err == nil {
+				t.Errorf("%q: accepted as %+v", c.in, got)
 			}
-			if !ok {
-				return
-			}
-			if hasProto != c.wantHasProto || (hasProto && proto != c.wantProto) {
-				t.Errorf("protocol = (%d, %v), want (%d, %v)", proto, hasProto, c.wantProto, c.wantHasProto)
-			}
-			if hasPort != c.wantHasPort || (hasPort && port != c.wantPort) {
-				t.Errorf("port = (%d, %v), want (%d, %v)", port, hasPort, c.wantPort, c.wantHasPort)
-			}
-		})
+			continue
+		}
+		if err != nil || got != c.want {
+			t.Errorf("%q = %+v (%v), want %+v", c.in, got, err, c.want)
+		}
 	}
 }
 
-// FuzzParseFlowDescription — C20: ParseFlowDescription parses content
-// that originated from an external Diameter peer (the PCRF's
-// Flow-Description AVP), extending this project's C20 rule (originally
-// scoped to GTPv2-C/PFCP/GTP-U wire bytes) to this phase's first non-GTP
-// wire-adjacent parser of untrusted peer content — see
-// docs/compliance/phase9-gx-diameter-client.md.
-func FuzzParseFlowDescription(f *testing.F) {
-	seeds := []string{
+// FuzzFlowFromDescription — C20: FlowFromDescription parses content from
+// the PCRF (a Gx Flow-Description AVP).
+func FuzzFlowFromDescription(f *testing.F) {
+	for _, s := range []string{
 		"permit out 17 from any to assigned 12345",
-		"permit out 6 from any to assigned 443-8443",
-		"permit out ip from any to assigned",
-		"permit in 17 from any 5000 to assigned",
-		"",
-		"permit out 17 from any",
+		"permit out 17 from 198.51.100.7 5060 to assigned 40000-40010",
+		"permit in 6 from assigned 1024-65535 to 2001:db8::/32 443",
+		"permit out ip from 10.1.2.0/24 to assigned",
 		"deny out 17 from any to assigned",
-		"permit out 999999999999 from any to assigned 80",
-		"permit out 17 from any to assigned -1",
-		"a b c d e f g h i j k l m n o p",
-	}
-	for _, s := range seeds {
+	} {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, s string) {
-		// Must never panic on arbitrary peer-supplied input.
-		ParseFlowDescription(s)
+		fl, err := FlowFromDescription(s)
+		if err != nil {
+			return
+		}
+		if fl.RemotePortHi < fl.RemotePortLo || fl.LocalPortHi < fl.LocalPortLo {
+			t.Fatalf("%q: inverted port range %+v", s, fl)
+		}
 	})
 }

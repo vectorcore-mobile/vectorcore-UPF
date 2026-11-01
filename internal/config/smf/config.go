@@ -10,10 +10,14 @@ package smfconfig
 
 import (
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
+	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"vectorcore-upf/internal/ipfilter"
 )
 
 const DefaultPath = "/etc/vectorcore/upf/smf.yaml"
@@ -22,8 +26,18 @@ type Config struct {
 	SMF  SMFConfig   `yaml:"smf"`
 	GTPC GTPCConfig  `yaml:"gtpc"`
 	APNs []APNConfig `yaml:"apns"`
-	PFCP PFCPConfig  `yaml:"pfcp"`
-	QoS  QoSConfig   `yaml:"qos"`
+	// LocalPolicy is a map of named local policy profiles an APN can opt
+	// into via its own fallback_local_policy field, for use only when Gx
+	// CCR-I fails (internal/smf/policy.FallbackPolicy, internal/smf/attach
+	// .Establish). Not a standing/always-on policy source — an APN with no
+	// fallback_local_policy set never consults this map at all. See
+	// FallbackPolicy's doc comment for the design (RFC 4006 §5.7 CCFH in
+	// spirit, local-only) and why this replaced Stage B's original
+	// always-on per-APN pcc:/dedicated_bearer: config after the user found
+	// no real-world SMF (confirmed against /usr/src/open5gs) carries a
+	// standing static PCC config independent of Gx.
+	LocalPolicy map[string]LocalPolicyConfig `yaml:"local_policy"`
+	PFCP        PFCPConfig                   `yaml:"pfcp"`
 	// Diameter is this SMF's single, shared Diameter peer/transport
 	// config (Stage C Phase 9c originally, unified across applications by
 	// the fix-up documented in
@@ -116,10 +130,26 @@ type APNConfig struct {
 	// this project offers.
 	DNSv6   []string `yaml:"dns_v6"`
 	PCSCFv6 []string `yaml:"pcscf_v6"`
-	// PCC is this APN's static local policy (Stage B Phase 7) — see
-	// PCCConfig's doc comment for why this is local operator config, not
-	// a spec-derived or PCRF-sourced value.
-	PCC PCCConfig `yaml:"pcc"`
+	// DSCPByQCI maps a QCI value (key, as a string since YAML maps need
+	// string/int-convertible keys — parsed as uint8) to a DSCP value
+	// (0-63) to mark bearers using that QCI, both on the outer GTP-U
+	// header (TS 29.244 §8.2.12 Transport Level Marking) and, as
+	// UPF-local behavior with no corresponding wire IE, the inner
+	// subscriber IP packet. A QCI not listed here gets no DSCP marking of
+	// either kind (see internal/smf/policy.Rule.DSCPForQCI). Always-on,
+	// independent of local_policy/fallback_local_policy below — marking
+	// applies to whatever QCI is actually in use regardless of whether it
+	// came from Gx or a fallback policy.
+	DSCPByQCI map[uint8]int `yaml:"dscp_by_qci"`
+	// FallbackLocalPolicy names an entry in the top-level local_policy map
+	// this APN opts into for Gx CCR-I failure only — empty (the default)
+	// or a name that doesn't exist in local_policy is rejected at config
+	// load time (see validate()) means no fallback: Gx CCR-I failure
+	// always rejects the Create Session. Requires gx.enabled to also be
+	// true (see validate()) — see internal/smf/policy.FallbackPolicy's doc
+	// comment for the full design and why this project does not carry a
+	// standing/always-on static PCC config the way Stage B originally did.
+	FallbackLocalPolicy string `yaml:"fallback_local_policy"`
 	// Charging is this APN's usage-reporting configuration (Stage C Phase
 	// 10) — see ChargingConfig's doc comment.
 	Charging ChargingConfig `yaml:"charging"`
@@ -201,39 +231,46 @@ type ChargingConfig struct {
 	// "accounting-only alternative/complement where Gy isn't used"
 	// framing exactly.
 	RadiusEnabled bool `yaml:"radius_enabled"`
+	// FinalUnitAllowFilters (audit C-4) are IPFilterRules (RFC 6733 §4.3)
+	// this APN's subscribers may still reach once the OCS's REDIRECT or
+	// RESTRICT_ACCESS takes effect — e.g. DNS, or the top-up portal by
+	// address. RFC 4006 §5.6.3: "An entity other than the credit-control
+	// server may provision the access device with appropriate IP packet
+	// filters ... The access device passes IP packets according to the
+	// filter rules that may have been received in the
+	// Credit-Control-Answer message in addition to those that may have
+	// been configured by the other entity." Applied after the OCS's own
+	// rules ("Explicitly signaled redirect or restrict instructions
+	// always take precedence over configured ones", §5.6). Each rule has
+	// one direction: list "in" (from the UE) and "out" (to the UE) rules.
+	FinalUnitAllowFilters []string `yaml:"final_unit_allow_filters"`
 }
 
-// PCCConfig is one APN's static PCEF policy per TS 23.203 (Stage B Phase
-// 7, internal/smf/policy). Per that package's doc comment (quoting TS
-// 23.401 §4.7.5's NOTE that "local configuration of PCEF static policy...
-// is not subject to standardization"), the *shape* of this config is this
-// project's own choice; the *values* an operator puts in it (AMBR, DSCP)
-// are still real spec-defined QoS concepts (TS 23.401 §4.7.3, TS 29.244
-// §8.2.12) being applied, not invented.
-type PCCConfig struct {
-	// AMBRKbpsUL/DL is this APN's local APN-AMBR ceiling in kbps. 0 means
-	// no local ceiling (defer entirely to whatever the SGW/MME signaled,
-	// or unlimited if that was also 0/absent). TS 23.401 §4.7.3: "the
-	// subscribed APN-AMBR... applies... unless the APN-AMBR is
-	// modified by... the PDN GW, based on local policy" — this is that
-	// local-policy override/cap, applied as a minimum with the
-	// peer-signaled value (see policy.Rule.EffectiveMBR), never a blind
-	// replacement.
+// LocalPolicyConfig is one named local_policy profile (Stage B Phase 7
+// originally, restructured after further design discussion into an
+// explicitly opt-in, Gx-CCR-I-failure-only mechanism — see
+// internal/smf/policy.FallbackPolicy's doc comment for the full design and
+// its RFC 4006 §5.7 CCFH grounding). Per that type's doc comment (quoting
+// TS 23.401 §4.7.5's NOTE that "local configuration of PCEF static
+// policy... is not subject to standardization"), the *shape* of this
+// config is this project's own choice; the *values* an operator puts in
+// it (AMBR, dedicated-bearer QCI/GBR/MBR) are still real spec-defined QoS
+// concepts (TS 23.401 §4.7.3, TS 29.274 §8.15) being applied, not
+// invented.
+type LocalPolicyConfig struct {
+	// AMBRKbpsUL/DL is this policy's APN-AMBR ceiling in kbps, applied as
+	// a cap on the peer-signaled MBR only for a session whose Gx CCR-I
+	// failed and whose APN referenced this policy by name — see
+	// internal/smf/policy.AMBR.EffectiveMBR's doc comment. 0 means no
+	// ceiling (unlimited, or defer entirely to whatever the SGW/MME
+	// signaled).
 	AMBRKbpsUL uint64 `yaml:"ambr_kbps_ul"`
 	AMBRKbpsDL uint64 `yaml:"ambr_kbps_dl"`
-	// DSCPByQCI maps a QCI value (key, as a string since YAML maps need
-	// string/int-convertible keys — parsed as uint8) to a DSCP value
-	// (0-63) to mark bearers using that QCI, both on the outer GTP-U
-	// header (TS 29.244 §8.2.12 Transport Level Marking) and, as
-	// UPF-local behavior with no corresponding wire IE, the inner
-	// subscriber IP packet. A QCI not listed here gets no DSCP marking of
-	// either kind (see internal/smf/policy.Rule.DSCPForQCI).
-	DSCPByQCI map[uint8]int `yaml:"dscp_by_qci"`
 
-	// DedicatedBearer is this APN's static dedicated-bearer trigger (Stage
-	// B Phase 8). Omitted/zero-QCI means this APN never creates one — see
-	// internal/smf/policy.DedicatedBearerRule's doc comment for the
-	// single-dedicated-bearer-per-APN scope cut and the hard "never a
+	// DedicatedBearer is this policy's dedicated-bearer trigger (Stage B
+	// Phase 8). Omitted/zero-QCI means using this policy never creates
+	// one — see internal/smf/policy.DedicatedBearerRule's doc comment for
+	// the single-dedicated-bearer-per-APN scope cut and the hard "never a
 	// PCRF" boundary this stays inside (a static config entry, not a
 	// dynamic trigger).
 	DedicatedBearer DedicatedBearerConfig `yaml:"dedicated_bearer"`
@@ -381,16 +418,24 @@ type GxConfig struct {
 	// treating the request as failed (implementation-defined, not
 	// spec-fixed — TS 29.212 sets no numeric CCR/CCA timeout).
 	RequestTimeoutSeconds int `yaml:"request_timeout_seconds"`
-	// Fallback controls Create Session behavior when the PCRF is
-	// unreachable or CCR-I fails/times out: "reject" (default) fails the
-	// Create Session with Cause=System Failure, matching how an
-	// unreachable PFCP peer is already treated (Stage A); "static" falls
-	// back to the APN's Stage B static internal/smf/policy.Rule instead.
-	// Neither behavior is spec-mandated — TS 29.212/23.203 describe the
-	// PCRF-reachable case, not PCRF-failure handling — so this is a
-	// documented local design decision, not a spec citation.
-	Fallback string `yaml:"fallback"`
 }
+
+// Gx CCR-I failure behavior: reject with Cause=System Failure (matching how
+// an unreachable PFCP peer is already treated, Stage A) unless the
+// session's APN set fallback_local_policy to a real internal/config/smf
+// .Config.LocalPolicy entry, in which case internal/smf/attach.Establish
+// falls back to that named policy's AMBR/DedicatedBearer instead. This
+// deployment's PCRF is converged into its HSS (see project memory), so
+// reject-by-default remains the right default — the user removed the
+// original global "gx.fallback: static" option for that reason — but a
+// later design discussion (RFC 4006 §5.7's CCFH AVP, and Cisco StarOS's
+// own credit-control-failure-handling config, which the user has access to
+// but has never needed to use) established that a real per-APN opt-in
+// fallback is still a legitimate, narrower mechanism worth keeping. See
+// internal/smf/policy.FallbackPolicy's doc comment for the full design.
+// Gy's own fallback (internal/config/smf.GyConfig.Fallback) remains a
+// separate, untouched mechanism — nothing was said about the OCS being
+// part of the same converged infrastructure.
 
 // GyConfig configures the SMF's Gy Diameter Online Charging application
 // (Stage C Phase 10b, internal/smf/gy) toward an OCS — configured via
@@ -426,6 +471,27 @@ type GyConfig struct {
 	// TS 32.299 describes the OCS-reachable case, not OCS-failure
 	// handling.
 	Fallback string `yaml:"fallback"`
+	// FilterLists (audit C-4) names the IPFilterRule lists an OCS's
+	// Filter-Id may reference in a Final-Unit-Indication. RFC 7155 §4.4.7:
+	// "The Filter-Id AVP ... contains the name of the filter list for this
+	// user"; RFC 4006 §8.34: it "can be used to reference an IP filter
+	// list installed in the access device by means other than the
+	// Diameter credit-control application, e.g., locally configured".
+	FilterLists map[string][]string `yaml:"filter_lists"`
+	// FinalUnitValiditySeconds (audit C-4) is how long a REDIRECT or
+	// RESTRICT_ACCESS restriction lasts before the SMF asks the OCS again
+	// when the OCS's answer carries no Validity-Time. RFC 4006 §5.6.2 says
+	// that answer "MUST include the Validity-Time AVP"; this covers an OCS
+	// that omits it. A local value, not a spec one. Default (and 0) 300.
+	FinalUnitValiditySeconds int `yaml:"final_unit_validity_seconds"`
+}
+
+// FinalUnitValidity is FinalUnitValiditySeconds with its default applied.
+func (g GyConfig) FinalUnitValidity() time.Duration {
+	if g.FinalUnitValiditySeconds <= 0 {
+		return 300 * time.Second
+	}
+	return time.Duration(g.FinalUnitValiditySeconds) * time.Second
 }
 
 // S6bConfig configures the SMF's S6b Diameter AAA client (Stage D Phase
@@ -487,6 +553,31 @@ type PFCPTimers struct {
 
 type PFCPHeartbeat struct {
 	IntervalSeconds int `yaml:"interval_seconds"`
+	// MaxPathFailureSeconds is how long the SMF keeps its sessions while
+	// Heartbeat Requests to the UPF go unanswered before releasing them
+	// (audit H-1, TS 23.007 Rel-15 §20.2.1 "operator configurable maximum
+	// path failure duration", §20.2.9.2). 0 releases them at the first
+	// failure. Keep it below the UPF's pfcp.heartbeat.cp_unreachable_seconds,
+	// so the SMF gives up first and the UPF never deletes sessions the SMF
+	// still holds.
+	MaxPathFailureSeconds int `yaml:"max_path_failure_seconds"`
+}
+
+// PathManagementConfig configures GTPv2-C path management toward the SGW,
+// ePDG and TWAN peers (audit H-1, TS 23.007 Rel-15 §20). Implementation
+// choices except the 60 s floor on EchoIntervalSeconds, which is §20.1:
+// "an Echo Request shall not be sent more often than every 60 s on each
+// path".
+type PathManagementConfig struct {
+	// Enabled turns Echo Request probing on. Restart detection from the
+	// Recovery IE in peer messages is always on.
+	Enabled bool `yaml:"enabled"`
+	// EchoIntervalSeconds is the probe interval; a peer heard from within
+	// it is not probed (§20.1's recommendation).
+	EchoIntervalSeconds int `yaml:"echo_interval_seconds"`
+	// MaxPathFailureSeconds is how long a peer's PDN connections are kept
+	// after its path fails (§20.2.1); 0 releases them at once.
+	MaxPathFailureSeconds int `yaml:"max_path_failure_seconds"`
 }
 
 // GTPCConfig configures the GTPv2-C S5/S8-C access front-end (the role TS
@@ -518,9 +609,27 @@ type GTPCConfig struct {
 	// a TWAN/TWAG, TS 23.402's S2a architecture) on the shared listener
 	// above.
 	S2A S2AConfig `yaml:"s2a"`
+	// QoS configures outer-packet DSCP marking for this GTPv2-C access
+	// front-end's own control-plane traffic. Nested here (not top-level)
+	// because it is GTP-C-specific content, not a shared/general QoS
+	// namespace — matches how Diameter's own QoS marking correctly lives
+	// under diameter.qos (Phase 9c) rather than a bare top-level key.
+	QoS QoSConfig `yaml:"qos"`
+	// PathManagement is GTPv2-C Echo path management toward every peer
+	// (audit H-1).
+	PathManagement PathManagementConfig `yaml:"path_management"`
 }
 
 type S5CConfig struct {
+	// Listen must be a concrete, single, routable IP:port this process
+	// binds to — never a wildcard (0.0.0.0, or :: for IPv6). This same IP
+	// is also what gets advertised to GTPv2-C peers in the Sender F-TEID
+	// IE (TS 29.274 §8.22) on Create Session Response, so a wildcard bind
+	// would have nothing valid to advertise: "0.0.0.0" is not a usable
+	// destination address a peer could send a response to. There is
+	// deliberately no separate "advertised IP" field — this deployment
+	// only ever wants one IP here, so listen and advertised are the same
+	// value by construction (see validate()'s wildcard rejection).
 	Listen string       `yaml:"listen"`
 	Timers TimersConfig `yaml:"timers"`
 }
@@ -568,14 +677,15 @@ type DSCPConfig struct {
 type SMFConfig struct {
 	NodeID string     `yaml:"node_id"`
 	PLMN   PLMNConfig `yaml:"plmn"`
-	// StateDir is the directory for persisted runtime state — the
-	// GTPv2-C restart counter (internal/smf/recovery). Defaults to
+	// RecoveryStateDir is the directory holding the one file this process
+	// persists across restarts: the GTPv2-C restart counter
+	// (internal/smf/recovery). Not session/subscriber state — SQLite
+	// session persistence was removed (see
+	// docs/compliance/persistence-removal.md); this field kept the old
+	// "state_dir" name after that removal even though it no longer holds
+	// general state, which is why it was renamed here. Defaults to
 	// /var/lib/vectorcore-upf if empty.
-	StateDir string `yaml:"state_dir"`
-	// ControlPlaneIP is the control-plane IP advertised in Sender F-TEID IEs on the
-	// GTPv2-C S5/S8-C access front-end per TS 29.274 §8.22. If empty, it must be
-	// derived from the S5/S8-C listen address once that binding is configured.
-	ControlPlaneIP string `yaml:"control_plane_ip"`
+	RecoveryStateDir string `yaml:"recovery_state_dir"`
 }
 
 type PLMNConfig struct {
@@ -619,25 +729,29 @@ func Default() *Config {
 	return &Config{
 		GTPC: GTPCConfig{
 			S5C: S5CConfig{
-				Listen: "0.0.0.0:2123",
+				// No default: must be a specific, routable IP (never a
+				// wildcard), so it is always required from the operator's
+				// own config rather than silently defaulted — see
+				// validate()'s wildcard rejection.
 				Timers: TimersConfig{T3ResponseSeconds: 3, N3Requests: 5},
 			},
+			PathManagement: PathManagementConfig{Enabled: true, EchoIntervalSeconds: 60, MaxPathFailureSeconds: 120},
 		},
 		PFCP: PFCPConfig{
 			Listen:    "0.0.0.0:8805",
 			Timers:    PFCPTimers{T1ResponseSeconds: 3, N1Requests: 5},
-			Heartbeat: PFCPHeartbeat{IntervalSeconds: 10},
+			Heartbeat: PFCPHeartbeat{IntervalSeconds: 10, MaxPathFailureSeconds: 30},
 		},
 		Diameter: DiameterConfig{
 			WatchdogIntervalSeconds: 30,
 		},
 		Gx: GxConfig{
 			RequestTimeoutSeconds: 5,
-			Fallback:              "reject",
 		},
 		Gy: GyConfig{
-			RequestTimeoutSeconds: 5,
-			Fallback:              "reject",
+			RequestTimeoutSeconds:    5,
+			Fallback:                 "reject",
+			FinalUnitValiditySeconds: 300,
 		},
 		Radius: RadiusConfig{
 			TimeoutSeconds: 5,
@@ -656,23 +770,44 @@ func (c *Config) validate() error {
 	if c.GTPC.S5C.Listen == "" {
 		return fmt.Errorf("gtpc.s5c.listen must be set")
 	}
+	// gtpc.s5c.listen must be a concrete, single IP:port — never a
+	// wildcard bind. This same IP doubles as the control-plane IP
+	// advertised in Sender F-TEID IEs (TS 29.274 §8.22), so a wildcard
+	// (0.0.0.0, or :: for IPv6) would leave nothing valid to advertise:
+	// it is not a usable destination address a peer could send a
+	// response to, and this deployment never wants more than one IP
+	// here anyway. Collapsed from a separate smf.control_plane_ip field
+	// per the user's explicit decision.
+	listenHost, _, err := net.SplitHostPort(c.GTPC.S5C.Listen)
+	if err != nil {
+		return fmt.Errorf("gtpc.s5c.listen %q must be a host:port address: %w", c.GTPC.S5C.Listen, err)
+	}
+	listenAddr, err := netip.ParseAddr(listenHost)
+	if err != nil || !listenAddr.Is4() {
+		return fmt.Errorf("gtpc.s5c.listen %q must have a valid IPv4 host", c.GTPC.S5C.Listen)
+	}
+	if listenAddr.IsUnspecified() {
+		return fmt.Errorf("gtpc.s5c.listen %q must be a specific IP, never a wildcard bind (0.0.0.0) — this same IP is advertised to GTPv2-C peers in the Sender F-TEID IE, so a wildcard leaves nothing valid to advertise", c.GTPC.S5C.Listen)
+	}
 	if c.GTPC.S5C.Timers.T3ResponseSeconds <= 0 {
 		return fmt.Errorf("gtpc.s5c.timers.t3_response_seconds must be positive")
 	}
 	if c.GTPC.S5C.Timers.N3Requests <= 0 {
 		return fmt.Errorf("gtpc.s5c.timers.n3_requests must be positive")
 	}
+	// TS 23.007 Rel-15 §20.1: "an Echo Request shall not be sent more
+	// often than every 60 s on each path".
+	if pm := c.GTPC.PathManagement; pm.Enabled && pm.EchoIntervalSeconds < 60 {
+		return fmt.Errorf("gtpc.path_management.echo_interval_seconds must be at least 60 (TS 23.007 §20.1)")
+	}
+	if c.GTPC.PathManagement.MaxPathFailureSeconds < 0 {
+		return fmt.Errorf("gtpc.path_management.max_path_failure_seconds must not be negative")
+	}
 	// S2B/S2A (Stage D Phases 11/12): no per-access-type Listen/Timers to
 	// validate any more — they run on the shared gtpc.s5c listener above,
 	// gated purely by their own Enabled flag.
-	if c.SMF.ControlPlaneIP == "" {
-		return fmt.Errorf("smf.control_plane_ip must be set")
-	}
-	if addr, err := netip.ParseAddr(c.SMF.ControlPlaneIP); err != nil || !addr.Is4() {
-		return fmt.Errorf("smf.control_plane_ip %q must be a valid IPv4 address", c.SMF.ControlPlaneIP)
-	}
-	if c.QoS.OuterMarking.GTPC.Enabled && (c.QoS.OuterMarking.GTPC.DSCP < 0 || c.QoS.OuterMarking.GTPC.DSCP > 63) {
-		return fmt.Errorf("qos.outer_marking.gtpc.dscp must be in range 0-63")
+	if c.GTPC.QoS.OuterMarking.GTPC.Enabled && (c.GTPC.QoS.OuterMarking.GTPC.DSCP < 0 || c.GTPC.QoS.OuterMarking.GTPC.DSCP > 63) {
+		return fmt.Errorf("gtpc.qos.outer_marking.gtpc.dscp must be in range 0-63")
 	}
 	if len(c.APNs) == 0 {
 		return fmt.Errorf("at least one apns entry must be configured")
@@ -741,9 +876,9 @@ func (c *Config) validate() error {
 		if apn.MTU != 0 && (apn.MTU < 68 || apn.MTU > 65535) {
 			return fmt.Errorf("apns: %q mtu %d must be 0 (unset) or in range 68-65535", apn.Name, apn.MTU)
 		}
-		for qci, dscp := range apn.PCC.DSCPByQCI {
+		for qci, dscp := range apn.DSCPByQCI {
 			if dscp < 0 || dscp > 63 {
-				return fmt.Errorf("apns: %q pcc.dscp_by_qci[%d] must be in range 0-63", apn.Name, qci)
+				return fmt.Errorf("apns: %q dscp_by_qci[%d] must be in range 0-63", apn.Name, qci)
 			}
 		}
 		if apn.S6bIMSAuth && !c.S6b.Enabled {
@@ -751,6 +886,11 @@ func (c *Config) validate() error {
 		}
 		if apn.Charging.Enabled && apn.Charging.InitialVolumeQuotaBytes == 0 {
 			return fmt.Errorf("apns: %q charging.initial_volume_quota_bytes must be positive when charging.enabled is true", apn.Name)
+		}
+		for _, r := range apn.Charging.FinalUnitAllowFilters {
+			if _, err := ipfilter.Parse(r); err != nil {
+				return fmt.Errorf("apns: %q charging.final_unit_allow_filters: %w", apn.Name, err)
+			}
 		}
 		if apn.Charging.RadiusEnabled && !c.Radius.Enabled {
 			return fmt.Errorf("apns: %q charging.radius_enabled requires radius.enabled to also be true", apn.Name)
@@ -763,23 +903,38 @@ func (c *Config) validate() error {
 				return fmt.Errorf("apns: %q header_enrichment.source_attribute must be \"msisdn\" (the only implemented source attribute), got %q", apn.Name, apn.HeaderEnrichment.SourceAttribute)
 			}
 		}
-		if db := apn.PCC.DedicatedBearer; db.QCI != 0 {
+		// fallback_local_policy (see internal/smf/policy.FallbackPolicy's
+		// doc comment): requires gx.enabled — there is no Gx to fail
+		// without it, so a fallback would never fire, a likely operator
+		// mistake worth catching at load time rather than leaving a silent
+		// no-op — and the name must resolve to a real local_policy entry.
+		if apn.FallbackLocalPolicy != "" {
+			if !c.Gx.Enabled {
+				return fmt.Errorf("apns: %q fallback_local_policy %q requires gx.enabled to also be true (there is no Gx to fail without it)", apn.Name, apn.FallbackLocalPolicy)
+			}
+			if _, ok := c.LocalPolicy[apn.FallbackLocalPolicy]; !ok {
+				return fmt.Errorf("apns: %q fallback_local_policy %q does not match any local_policy entry", apn.Name, apn.FallbackLocalPolicy)
+			}
+		}
+	}
+	for name, lp := range c.LocalPolicy {
+		if db := lp.DedicatedBearer; db.QCI != 0 {
 			switch db.FilterDirection {
 			case "", "downlink", "uplink", "bidirectional":
 			default:
-				return fmt.Errorf("apns: %q pcc.dedicated_bearer.filter_direction %q must be one of: downlink, uplink, bidirectional", apn.Name, db.FilterDirection)
+				return fmt.Errorf("local_policy: %q dedicated_bearer.filter_direction %q must be one of: downlink, uplink, bidirectional", name, db.FilterDirection)
 			}
 			if db.PriorityLevel != 0 && (db.PriorityLevel < 1 || db.PriorityLevel > 15) {
-				return fmt.Errorf("apns: %q pcc.dedicated_bearer.priority_level must be 0 (unset) or in range 1-15 per TS 29.274 §8.15", apn.Name)
+				return fmt.Errorf("local_policy: %q dedicated_bearer.priority_level must be 0 (unset) or in range 1-15 per TS 29.274 §8.15", name)
 			}
 			if db.PreemptionCapabilityBit > 1 {
-				return fmt.Errorf("apns: %q pcc.dedicated_bearer.preemption_capability_bit must be 0 or 1", apn.Name)
+				return fmt.Errorf("local_policy: %q dedicated_bearer.preemption_capability_bit must be 0 or 1", name)
 			}
 			if db.PreemptionVulnerabilityBit > 1 {
-				return fmt.Errorf("apns: %q pcc.dedicated_bearer.preemption_vulnerability_bit must be 0 or 1", apn.Name)
+				return fmt.Errorf("local_policy: %q dedicated_bearer.preemption_vulnerability_bit must be 0 or 1", name)
 			}
 			if db.FilterProtocol == 0 && db.FilterRemotePort == 0 {
-				return fmt.Errorf("apns: %q pcc.dedicated_bearer requires at least one of filter_protocol/filter_remote_port (internal/gtpv2/tft requires a non-empty packet filter)", apn.Name)
+				return fmt.Errorf("local_policy: %q dedicated_bearer requires at least one of filter_protocol/filter_remote_port (internal/gtpv2/tft requires a non-empty packet filter)", name)
 			}
 		}
 	}
@@ -797,6 +952,9 @@ func (c *Config) validate() error {
 	}
 	if c.PFCP.Heartbeat.IntervalSeconds <= 0 {
 		return fmt.Errorf("pfcp.heartbeat.interval_seconds must be positive")
+	}
+	if c.PFCP.Heartbeat.MaxPathFailureSeconds < 0 {
+		return fmt.Errorf("pfcp.heartbeat.max_path_failure_seconds must not be negative")
 	}
 	// Diameter.* is validated once, shared by Gx, Gy, and S6b (unified by
 	// the fix-up documented in
@@ -847,11 +1005,12 @@ func (c *Config) validate() error {
 		if c.Gx.RequestTimeoutSeconds <= 0 {
 			return fmt.Errorf("gx.request_timeout_seconds must be positive when gx.enabled is true")
 		}
-		switch c.Gx.Fallback {
-		case "reject", "static":
-		default:
-			return fmt.Errorf("gx.fallback %q must be one of: reject, static", c.Gx.Fallback)
-		}
+		// No global gx.fallback option any more: CCR-I failure rejects the
+		// Create Session (Cause=System Failure) unless the session's own
+		// APN opted into a named fallback_local_policy — see the comment
+		// above GyConfig's Fallback field (search "Gx CCR-I failure
+		// behavior") and internal/smf/policy.FallbackPolicy's doc comment
+		// for the full design.
 	}
 	if c.Gy.Enabled {
 		if c.Gy.DestinationRealm == "" {
@@ -864,6 +1023,16 @@ func (c *Config) validate() error {
 		case "reject", "static":
 		default:
 			return fmt.Errorf("gy.fallback %q must be one of: reject, static", c.Gy.Fallback)
+		}
+		if c.Gy.FinalUnitValiditySeconds < 0 {
+			return fmt.Errorf("gy.final_unit_validity_seconds must not be negative (0 = the default, 300)")
+		}
+		for name, rules := range c.Gy.FilterLists {
+			for _, r := range rules {
+				if _, err := ipfilter.Parse(r); err != nil {
+					return fmt.Errorf("gy.filter_lists[%q]: %w", name, err)
+				}
+			}
 		}
 	}
 	if c.S6b.Enabled {

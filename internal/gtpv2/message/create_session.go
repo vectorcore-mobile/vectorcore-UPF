@@ -150,7 +150,12 @@ type CreateSessionResponseParams struct {
 	// PCO and this phase has response content to offer for it (Stage A
 	// Phase 5, see internal/gtpv2/pco). Absent is always valid: PCO is
 	// Conditional, not Mandatory, on the response.
-	PCO      *ie.IE
+	PCO *ie.IE
+	// APNAMBR (audit M-3): Table 7.2.2-1 "Aggregate Maximum Bit Rate
+	// (APN-AMBR) | C | ... It shall be included on the S5/S8, S4/S11 and
+	// S2a/S2b interfaces if the received APN-AMBR has been modified by the
+	// PCRF." Instance 0.
+	APNAMBR  *ie.IE
 	Recovery *ie.IE // included only on first contact with this peer
 }
 
@@ -183,6 +188,9 @@ func MarshalCreateSessionResponse(req *CreateSessionRequest, cause uint8, p Crea
 	}
 	if p.APNRestriction != nil {
 		ies = append(ies, p.APNRestriction)
+	}
+	if p.APNAMBR != nil {
+		ies = append(ies, p.APNAMBR)
 	}
 	if p.BearerContext != nil {
 		ies = append(ies, p.BearerContext)

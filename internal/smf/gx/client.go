@@ -3,6 +3,7 @@ package gx
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -41,6 +42,67 @@ const (
 	ccRequestTypeTerminate = 3
 )
 
+// AVP codes and values for reporting an access change (audit M-2), each
+// quoted from docs/specs/29212-f90.doc (Table 5.3.1 rows and §5.3.x value
+// lists) or docs/specs/29273-f40.docx — see
+// docs/compliance/m2-access-handover.md's constant inventory.
+const (
+	avpEventTrigger = 1006 // §5.3.7: "Event-Trigger AVP (AVP code 1006) is of type Enumerated"
+	avpIPCANType    = 1027 // §5.3.27: "IP-CAN-Type AVP (AVP code 1027) is of type Enumerated"
+	avpRATType      = 1032 // §5.3.31: "RAT-Type AVP (AVP code 1032) is of type Enumerated"
+	avpANGWAddress  = 1050 // Table 5.3.1: "AN-GW-Address | 1050 | 5.3.49 | Address"
+	avpANTrusted    = 1503 // TS 29.273 §5.2.3.9: "AN-Trusted AVP (AVP Code 1503) is of type Enumerated"
+
+	// Event-Trigger values, §5.3.7.
+	eventTriggerRATChange       = 2  // "RAT_CHANGE (2)"
+	eventTriggerIPCANChange     = 7  // "IP-CAN_CHANGE (7)"
+	eventTriggerNoEventTriggers = 14 // "NO_EVENT_TRIGGERS (14)"
+)
+
+// IP-CAN-Type values, TS 29.212 §5.3.27: "3GPP-EPS (5)" and
+// "Non-3GPP-EPS (6)".
+const (
+	IPCANType3GPPEPS    uint32 = 5
+	IPCANTypeNon3GPPEPS uint32 = 6
+)
+
+// AN-Trusted values, TS 29.273 §5.2.3.9: "TRUSTED (0)", "UNTRUSTED (1)".
+const (
+	ANTrusted   uint32 = 0
+	ANUntrusted uint32 = 1
+)
+
+// RATTypeFromGTP maps a GTPv2-C RAT Type (TS 29.274 Table 8.17-1) to the
+// Gx RAT-Type AVP value (TS 29.212 §5.3.31) per TS 29.212 Annex C Table
+// C-1 ("RAT-Type specified for GTPv2" → "PCC related RAT-Type"): 1 UTRAN →
+// 1000, 2 GERAN → 1001, 3 WLAN → 0, 4 GAN → 1002, 6 EUTRAN → 1004, 7
+// Virtual → 1, 8 EUTRAN-NB-IoT → 1005. Other values have no Table C-1 row.
+func RATTypeFromGTP(gtp uint8) (uint32, bool) {
+	switch gtp {
+	case 1:
+		return 1000, true
+	case 2:
+		return 1001, true
+	case 3:
+		return 0, true
+	case 4:
+		return 1002, true
+	case 6:
+		return 1004, true
+	case 7:
+		return 1, true
+	case 8:
+		return 1005, true
+	}
+	return 0, false
+}
+
+// ErrAccessChangeNotArmed is SendCCRUAccessChange's result when the PCRF
+// has armed neither RAT_CHANGE nor IP-CAN_CHANGE for the session: both
+// require provisioning (§5.3.7 NOTE 2 lists the exceptions; these are not
+// among them), so no CCR-U is sent.
+var ErrAccessChangeNotArmed = errors.New("gx: PCRF has not armed RAT_CHANGE or IP-CAN_CHANGE")
+
 // Config is this client's Gx-application identity/timing configuration — a
 // same-shaped copy of internal/config/smf.GxConfig (plus the OriginHost/
 // OriginRealm shared identity from internal/config/smf.DiameterConfig)
@@ -61,7 +123,16 @@ type Config struct {
 // to this project's session/QER model. Returning a non-2001 Result-Code
 // causes the Client to answer RAA with that code instead.
 type RARHandler interface {
-	HandleReAuth(gxSessionID string, install []policy.DynamicRule, removeNames []string) (resultCode uint32)
+	HandleReAuth(gxSessionID string, r ReAuth) (resultCode uint32)
+}
+
+// ReAuth is one RAR's policy content (TS 29.212 §5.6.4).
+type ReAuth struct {
+	Install     []policy.DynamicRule
+	RemoveNames []string
+	// APNAMBR is the authorized APN-AMBR from the RAR's command-level
+	// QoS-Information (§4.5.5.7), nil if the RAR carries none (audit M-3).
+	APNAMBR *policy.AMBR
 }
 
 // Client is this SMF's Gx Diameter client (TS 29.212 §5.1: "The PCEF acts
@@ -88,8 +159,9 @@ type Client struct {
 	peers *peer.Manager
 	rar   RARHandler
 
-	mu      sync.Mutex
-	pending map[uint32]chan *diam.Message // keyed by HopByHopID
+	mu       sync.Mutex
+	pending  map[uint32]chan *diam.Message // keyed by HopByHopID
+	sessions map[string]*sessionState      // keyed by Gx Session-Id
 }
 
 // New loads this package's Gx dictionary and constructs a Client
@@ -104,7 +176,7 @@ func New(peers *peer.Manager, cfg Config, rar RARHandler, log *slog.Logger) (*Cl
 	if err := loadDictionary(); err != nil {
 		return nil, fmt.Errorf("gx: load dictionary: %w", err)
 	}
-	c := &Client{cfg: cfg, log: log, dp: dict.Default, peers: peers, rar: rar, pending: make(map[uint32]chan *diam.Message)}
+	c := &Client{cfg: cfg, log: log, dp: dict.Default, peers: peers, rar: rar, pending: make(map[uint32]chan *diam.Message), sessions: make(map[string]*sessionState)}
 	c.peers.EnableApplication(vendor3GPP, gxApplicationID)
 	c.peers.Handle(diam.CommandIndex{AppID: gxApplicationID, Code: gxCCCommandCode, Request: false}, diam.HandlerFunc(c.handleCCA))
 	c.peers.Handle(diam.CommandIndex{AppID: gxApplicationID, Code: gxRACommandCode, Request: true}, diam.HandlerFunc(c.handleRAR))
@@ -123,6 +195,44 @@ type CCRIParams struct {
 	IMSI string
 	APN  string
 	UEIP net.IP
+	// IPCANType is the session's IP-CAN-Type (IPCANType3GPPEPS or
+	// IPCANTypeNon3GPPEPS); zero sends 3GPP-EPS, as before audit M-2.
+	// §5.3.27: "The IP-CAN-Type AVP shall always be present during the
+	// IP-CAN session establishment."
+	IPCANType uint32
+	// APNAMBR is the subscribed APN-AMBR (the Create Session Request's,
+	// audit M-3), nil if not available. §4.5.1: "The PCEF shall also
+	// include the APN-AMBR if available using the APN-Aggregate-Max-
+	// Bitrate-DL/UL AVPs".
+	APNAMBR *policy.AMBR
+}
+
+// AccessChangeParams is SendCCRUAccessChange's input: the session's new
+// access after a handover (audit M-2).
+type AccessChangeParams struct {
+	GxSessionID string
+	IPCANType   uint32
+	// HasRATType/RATType: the new Gx RAT-Type (see RATTypeFromGTP).
+	HasRATType bool
+	RATType    uint32
+	// ANGWAddress is the new access gateway's control-plane address (SGW
+	// or ePDG/TWAN) — §5.3.49 "the control plane IPv4 and/or IPv6 (if
+	// available) address(es) of the access node gateway (SGW for 3GPP and
+	// AGW/ePDG for non-3GPP accesses)".
+	ANGWAddress net.IP
+	// HasANTrusted/ANTrusted: AN-Trusted for a non-3GPP access.
+	HasANTrusted bool
+	ANTrusted    uint32
+}
+
+// sessionState is what this Client tracks per Gx session: the next
+// CC-Request-Number (RFC 4006 §8.2: "starts from zero and is incremented
+// by one for each subsequent request") and the Event-Triggers the PCRF has
+// armed (§4.5.3 / §5.3.7: provided in CCA or RAR, a new list replacing
+// the old, NO_EVENT_TRIGGERS clearing it, absence leaving it unchanged).
+type sessionState struct {
+	nextRequestNumber uint32
+	triggers          map[uint32]bool
 }
 
 // CCAResult is a CCA-I's decoded content this package's caller needs.
@@ -133,6 +243,12 @@ type CCAResult struct {
 	GxSessionID string
 	ResultCode  uint32
 	Rules       []policy.DynamicRule
+	// RemoveNames are Charging-Rule-Remove rule names (a CCA-U may carry
+	// them, TS 29.212 §5.6.3).
+	RemoveNames []string
+	// APNAMBR is the authorized APN-AMBR (command-level QoS-Information,
+	// §4.5.5.7), nil if the CCA carries none (audit M-3).
+	APNAMBR *policy.AMBR
 }
 
 // SendCCRI sends a CCR-I (TS 29.212 §5.6.2, CC-Request-Type=
@@ -161,19 +277,139 @@ func (c *Client) SendCCRI(ctx context.Context, p CCRIParams) (*CCAResult, error)
 			diam.NewAVP(avp.SubscriptionIDData, avp.Mbit, 0, datatype.UTF8String(p.IMSI)),
 		},
 	})
-	// TS 29.212 §5.3.27: "3GPP-EPS (5)" — this project's only access
-	// type.
-	m.NewAVP(1027, avp.Mbit, vendor3GPP, datatype.Enumerated(5))
+	// TS 29.212 §5.3.27: "3GPP-EPS (5)" for S5/S8, "Non-3GPP-EPS (6)" for
+	// S2a/S2b (audit M-2: every session used to be reported as 3GPP-EPS).
+	ipCanType := p.IPCANType
+	if ipCanType == 0 {
+		ipCanType = IPCANType3GPPEPS
+	}
+	m.NewAVP(avpIPCANType, avp.Mbit, vendor3GPP, datatype.Enumerated(ipCanType))
 	m.NewAVP(avp.CalledStationID, avp.Mbit, 0, datatype.UTF8String(p.APN))
 	if p.UEIP != nil {
 		m.NewAVP(avp.FramedIPAddress, avp.Mbit, 0, datatype.Address(p.UEIP))
+	}
+	if a := p.APNAMBR; a != nil {
+		// §5.3.16 QoS-Information carrying only the APN-AMBR AVPs (§5.3.39/
+		// §5.3.40: in a CC-Request, "the subscribed maximum bitrate").
+		var q []*diam.AVP
+		if a.UL != 0 {
+			// Table 5.3.1: V set, M not set.
+			q = append(q, diam.NewAVP(avpAPNAggregateMaxBitrateUL, avp.Vbit, vendor3GPP, datatype.Unsigned32(kbpsToBps(a.UL))))
+		}
+		if a.DL != 0 {
+			q = append(q, diam.NewAVP(avpAPNAggregateMaxBitrateDL, avp.Vbit, vendor3GPP, datatype.Unsigned32(kbpsToBps(a.DL))))
+		}
+		if len(q) > 0 {
+			m.NewAVP(avpQoSInformation, avp.Mbit|avp.Vbit, vendor3GPP, &diam.GroupedAVP{AVP: q})
+		}
 	}
 
 	resp, err := c.roundTrip(ctx, m)
 	if err != nil {
 		return nil, err
 	}
-	return c.decodeCCA(resp, sessionID)
+	res, err := c.decodeCCA(resp, sessionID)
+	if err == nil && res.ResultCode == diameterSuccess {
+		c.mu.Lock()
+		st := &sessionState{nextRequestNumber: 1, triggers: map[uint32]bool{}}
+		applyEventTriggers(st, resp)
+		c.sessions[sessionID] = st
+		c.mu.Unlock()
+	}
+	return res, err
+}
+
+// SendCCRUAccessChange reports an access change of the IP-CAN session (a
+// handover between 3GPP and non-3GPP access, audit M-2; TS 23.402
+// §8.2.1.1 step 8 / §8.2.3 step 6A, PCEF-initiated IP-CAN Session
+// Modification) with a CCR-U (CC-Request-Type UPDATE_REQUEST, RFC 4006
+// §8.3), and returns the CCA. Only the armed triggers are reported:
+//   - RAT_CHANGE: "The new RAT type shall be provided in the RAT-Type AVP
+//     and AN-Trusted AVP if applicable."
+//   - IP-CAN_CHANGE: "IP-CAN-Type AVP shall be provided in the same
+//     request with the new value. The RAT-Type AVP, AN-Trusted AVP and
+//     AN-GW-Address AVP shall also be provided when applicable".
+//
+// If neither is armed it returns ErrAccessChangeNotArmed without sending.
+func (c *Client) SendCCRUAccessChange(ctx context.Context, p AccessChangeParams) (*CCAResult, error) {
+	c.mu.Lock()
+	st, ok := c.sessions[p.GxSessionID]
+	var ratArmed, ipcanArmed bool
+	var reqNum uint32
+	if ok {
+		ratArmed, ipcanArmed = st.triggers[eventTriggerRATChange], st.triggers[eventTriggerIPCANChange]
+		if ratArmed || ipcanArmed {
+			reqNum = st.nextRequestNumber
+			st.nextRequestNumber++
+		}
+	}
+	c.mu.Unlock()
+	if !ok {
+		return nil, fmt.Errorf("gx: unknown Gx session %q", p.GxSessionID)
+	}
+	if !ratArmed && !ipcanArmed {
+		return nil, ErrAccessChangeNotArmed
+	}
+
+	m := diam.NewRequest(gxCCCommandCode, gxApplicationID, c.dp)
+	m.NewAVP(avp.SessionID, avp.Mbit, 0, datatype.UTF8String(p.GxSessionID))
+	m.NewAVP(avp.AuthApplicationID, avp.Mbit, 0, datatype.Unsigned32(gxApplicationID))
+	m.NewAVP(avp.OriginHost, avp.Mbit, 0, datatype.DiameterIdentity(c.cfg.OriginHost))
+	m.NewAVP(avp.OriginRealm, avp.Mbit, 0, datatype.DiameterIdentity(c.cfg.OriginRealm))
+	m.NewAVP(avp.DestinationRealm, avp.Mbit, 0, datatype.DiameterIdentity(c.cfg.DestinationRealm))
+	m.NewAVP(avp.CCRequestType, avp.Mbit, 0, datatype.Enumerated(ccRequestTypeUpdate))
+	m.NewAVP(avp.CCRequestNumber, avp.Mbit, 0, datatype.Unsigned32(reqNum))
+	if ipcanArmed {
+		m.NewAVP(avpEventTrigger, avp.Mbit, vendor3GPP, datatype.Enumerated(eventTriggerIPCANChange))
+		m.NewAVP(avpIPCANType, avp.Mbit, vendor3GPP, datatype.Enumerated(p.IPCANType))
+		if p.ANGWAddress != nil {
+			// Table 5.3.1: AN-GW-Address flags V (M must not be set).
+			m.NewAVP(avpANGWAddress, 0, vendor3GPP, datatype.Address(p.ANGWAddress))
+		}
+	}
+	if ratArmed {
+		m.NewAVP(avpEventTrigger, avp.Mbit, vendor3GPP, datatype.Enumerated(eventTriggerRATChange))
+	}
+	if p.HasRATType {
+		// Table 5.3.1: RAT-Type flags V (M must not be set).
+		m.NewAVP(avpRATType, 0, vendor3GPP, datatype.Enumerated(p.RATType))
+	}
+	if p.HasANTrusted {
+		m.NewAVP(avpANTrusted, avp.Mbit, vendor3GPP, datatype.Enumerated(p.ANTrusted))
+	}
+
+	resp, err := c.roundTrip(ctx, m)
+	if err != nil {
+		return nil, err
+	}
+	res, err := c.decodeCCA(resp, p.GxSessionID)
+	if err == nil {
+		c.mu.Lock()
+		if st, ok := c.sessions[p.GxSessionID]; ok {
+			applyEventTriggers(st, resp)
+		}
+		c.mu.Unlock()
+	}
+	return res, err
+}
+
+// applyEventTriggers updates st from the Event-Trigger AVPs of a CCA or
+// RAR (§4.5.3 text quoted in sessionState's doc comment: a new complete
+// list replaces the old; NO_EVENT_TRIGGERS clears it; none present leaves
+// it as it was). Caller holds c.mu.
+func applyEventTriggers(st *sessionState, m *diam.Message) {
+	avps, _ := m.FindAVPs(avpEventTrigger, vendor3GPP)
+	if len(avps) == 0 {
+		return
+	}
+	st.triggers = map[uint32]bool{}
+	for _, a := range avps {
+		v, ok := a.Data.(datatype.Enumerated)
+		if !ok || uint32(v) == eventTriggerNoEventTriggers {
+			continue
+		}
+		st.triggers[uint32(v)] = true
+	}
 }
 
 // SendCCRT sends a CCR-T (TS 29.212 §5.6.2, CC-Request-Type=
@@ -182,6 +418,16 @@ func (c *Client) SendCCRI(ctx context.Context, p CCRIParams) (*CCAResult, error)
 // fact philosophy: a session being deleted locally must not be blocked or
 // rolled back by a slow/unreachable PCRF.
 func (c *Client) SendCCRT(ctx context.Context, gxSessionID string) {
+	// RFC 4006 §8.2: the CC-Request-Number continues from the session's
+	// last request (audit L-8: it used to be fixed at 1, which collides
+	// with a CCR-U's number).
+	reqNum := uint32(1)
+	c.mu.Lock()
+	if st, ok := c.sessions[gxSessionID]; ok {
+		reqNum = st.nextRequestNumber
+		delete(c.sessions, gxSessionID)
+	}
+	c.mu.Unlock()
 	m := diam.NewRequest(gxCCCommandCode, gxApplicationID, c.dp)
 	m.NewAVP(avp.SessionID, avp.Mbit, 0, datatype.UTF8String(gxSessionID))
 	m.NewAVP(avp.AuthApplicationID, avp.Mbit, 0, datatype.Unsigned32(gxApplicationID))
@@ -189,7 +435,7 @@ func (c *Client) SendCCRT(ctx context.Context, gxSessionID string) {
 	m.NewAVP(avp.OriginRealm, avp.Mbit, 0, datatype.DiameterIdentity(c.cfg.OriginRealm))
 	m.NewAVP(avp.DestinationRealm, avp.Mbit, 0, datatype.DiameterIdentity(c.cfg.DestinationRealm))
 	m.NewAVP(avp.CCRequestType, avp.Mbit, 0, datatype.Enumerated(ccRequestTypeTerminate))
-	m.NewAVP(avp.CCRequestNumber, avp.Mbit, 0, datatype.Unsigned32(1))
+	m.NewAVP(avp.CCRequestNumber, avp.Mbit, 0, datatype.Unsigned32(reqNum))
 
 	if _, err := c.roundTrip(ctx, m); err != nil {
 		c.log.Warn("gx: CCR-T failed (best-effort, session already torn down locally)", "gx_session_id", gxSessionID, "error", err)
@@ -242,7 +488,17 @@ func (c *Client) handleCCA(_ diam.Conn, m *diam.Message) {
 		c.log.Warn("gx: received CCA with no matching pending request", "hop_by_hop_id", m.Header.HopByHopID)
 		return
 	}
-	ch <- m
+	// Audit M-17: a second answer for the same Hop-by-Hop Identifier
+	// (one already taken, its channel full) has no outstanding request
+	// left — RFC 6733 §3: "An answer message that is received with an
+	// unknown Hop-by-Hop Identifier MUST be discarded." A blocking send
+	// here hung the handler, and go-diameter waits for its handlers
+	// before closing the connection.
+	select {
+	case ch <- m:
+	default:
+		c.log.Warn("gx: duplicate answer discarded", "hop_by_hop_id", m.Header.HopByHopID, "end_to_end_id", m.Header.EndToEndID)
+	}
 }
 
 func (c *Client) decodeCCA(m *diam.Message, sessionID string) (*CCAResult, error) {
@@ -281,24 +537,37 @@ func (c *Client) decodeCCA(m *diam.Message, sessionID string) (*CCAResult, error
 			res.Rules = append(res.Rules, rule)
 		}
 	}
+	res.RemoveNames = chargingRuleRemoveNames(m)
+	res.APNAMBR = apnAMBRFrom(m.AVP)
 	return res, nil
+}
+
+// chargingRuleRemoveNames returns the Charging-Rule-Name values of m's
+// Charging-Rule-Remove AVPs.
+func chargingRuleRemoveNames(m *diam.Message) []string {
+	var names []string
+	removes, _ := m.FindAVPs(avpChargingRuleRemoveCode(), vendor3GPP)
+	for _, rem := range removes {
+		grp, ok := rem.Data.(*diam.GroupedAVP)
+		if !ok {
+			continue
+		}
+		ns, _ := findAllChildren(grp, avpChargingRuleName, vendor3GPP)
+		for _, n := range ns {
+			if s, ok := n.Data.(datatype.OctetString); ok {
+				names = append(names, string(s))
+			}
+		}
+	}
+	return names
 }
 
 // handleRAR answers TS 29.212 §5.6.4's Re-Auth-Request. Per this
 // package's hard scope boundary (doc.go), this is the SMF reacting to its
 // own configured PCRF peer, never deciding policy itself: install/remove
-// AVPs are parsed and handed to c.rar verbatim.
-//
-// DEFERRED (see docs/compliance/phase9-gx-diameter-client.md): applying
-// an RAR-installed rule that requires a *new* dedicated bearer, or
-// removing one an RAR-removed rule previously created, needs the
-// session's SGW S5/S8-C UDP address and the live transport.Conn stored
-// for later async use — RAR arrives with no inbound GTPv2-C request to
-// piggyback conn/addr from, unlike Stage B Phase 8's synchronous
-// createDedicatedBearer call at session-establishment time. c.rar's
-// HandleReAuth still updates the session's QER/rule state for the
-// existing default bearer; only the *new-dedicated-bearer-via-RAR* path
-// is deferred.
+// AVPs and the command-level APN-AMBR (§4.5.5.7) are parsed and handed to
+// c.rar verbatim; internal/smf/gtpc's bearer binding applies them (audit
+// M-3/M-15).
 func (c *Client) handleRAR(conn diam.Conn, m *diam.Message) {
 	sidAVP, err := m.FindAVP(avp.SessionID, 0)
 	if err != nil {
@@ -325,23 +594,16 @@ func (c *Client) handleRAR(conn diam.Conn, m *diam.Message) {
 			}
 		}
 	}
-	removes, _ := m.FindAVPs(avpChargingRuleRemoveCode(), vendor3GPP)
-	for _, rem := range removes {
-		grp, ok := rem.Data.(*diam.GroupedAVP)
-		if !ok {
-			continue
-		}
-		names, _ := findAllChildren(grp, avpChargingRuleName, vendor3GPP)
-		for _, n := range names {
-			if s, ok := n.Data.(datatype.OctetString); ok {
-				removeNames = append(removeNames, string(s))
-			}
-		}
+	removeNames = chargingRuleRemoveNames(m)
+	c.mu.Lock()
+	if st, ok := c.sessions[string(sid)]; ok {
+		applyEventTriggers(st, m)
 	}
+	c.mu.Unlock()
 
 	resultCode := uint32(diameterSuccess)
 	if c.rar != nil {
-		resultCode = c.rar.HandleReAuth(string(sid), install, removeNames)
+		resultCode = c.rar.HandleReAuth(string(sid), ReAuth{Install: install, RemoveNames: removeNames, APNAMBR: apnAMBRFrom(m.AVP)})
 	}
 
 	a := m.Answer(resultCode)

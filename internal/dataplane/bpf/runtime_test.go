@@ -84,7 +84,7 @@ func TestBPFUplinkDecapsulation(t *testing.T) {
 	if err := dp.InitStats(counterID); err != nil {
 		t.Fatalf("InitStats: %v", err)
 	}
-	if err := dp.InstallULRule(teid, ueIP, netip.Addr{}, ActionForward, counterID, QER{GateOpen: true}); err != nil {
+	if err := dp.InstallULRule(teid, ueIP, netip.Addr{}, ActionForward, counterID, QER{GateOpen: true}, FilterSetRef{}); err != nil {
 		t.Fatalf("InstallULRule: %v", err)
 	}
 
@@ -138,7 +138,7 @@ func TestBPFDownlinkEncapsulation(t *testing.T) {
 	if err := dp.InitStats(counterID); err != nil {
 		t.Fatalf("InitStats: %v", err)
 	}
-	if err := dp.InstallDLRule(ueIP, DLFilter{}, sgwTEID, mustAddr(h.s5uPeer.ip), mustAddr(h.s5u.ip), ActionForward, counterID, QER{GateOpen: true}, false, 0); err != nil {
+	if err := dp.InstallDLRule(ueIP, DLFilter{}, sgwTEID, mustAddr(h.s5uPeer.ip), mustAddr(h.s5u.ip), ActionForward, counterID, QER{GateOpen: true}, false, 0, FilterSetRef{}); err != nil {
 		t.Fatalf("InstallDLRule: %v", err)
 	}
 
@@ -196,7 +196,7 @@ func TestBPFDownlinkDSCPMarking(t *testing.T) {
 	if err := dp.InitStats(counterID); err != nil {
 		t.Fatalf("InitStats: %v", err)
 	}
-	if err := dp.InstallDLRule(ueIP, DLFilter{}, sgwTEID, mustAddr(h.s5uPeer.ip), mustAddr(h.s5u.ip), ActionForward, counterID, QER{GateOpen: true}, false, 0); err != nil {
+	if err := dp.InstallDLRule(ueIP, DLFilter{}, sgwTEID, mustAddr(h.s5uPeer.ip), mustAddr(h.s5u.ip), ActionForward, counterID, QER{GateOpen: true}, false, 0, FilterSetRef{}); err != nil {
 		t.Fatalf("InstallDLRule: %v", err)
 	}
 
@@ -287,7 +287,7 @@ func TestBPFAntiSpoofingDropsMismatchedSourceIP(t *testing.T) {
 	if err := dp.InitStats(counterID); err != nil {
 		t.Fatalf("InitStats: %v", err)
 	}
-	if err := dp.InstallULRule(teid, boundUEIP, netip.Addr{}, ActionForward, counterID, QER{GateOpen: true}); err != nil {
+	if err := dp.InstallULRule(teid, boundUEIP, netip.Addr{}, ActionForward, counterID, QER{GateOpen: true}, FilterSetRef{}); err != nil {
 		t.Fatalf("InstallULRule: %v", err)
 	}
 
@@ -332,7 +332,7 @@ func TestBPFUplinkDecapsulationIPv6(t *testing.T) {
 	if err := dp.InitStats(counterID); err != nil {
 		t.Fatalf("InitStats: %v", err)
 	}
-	if err := dp.InstallULRule(teid, netip.Addr{}, ueIP6, ActionForward, counterID, QER{GateOpen: true}); err != nil {
+	if err := dp.InstallULRule(teid, netip.Addr{}, ueIP6, ActionForward, counterID, QER{GateOpen: true}, FilterSetRef{}); err != nil {
 		t.Fatalf("InstallULRule: %v", err)
 	}
 
@@ -379,7 +379,7 @@ func TestBPFUplinkIPv6RejectedWithoutHasIP6(t *testing.T) {
 		t.Fatalf("InitStats: %v", err)
 	}
 	// IPv4-only rule: no IPv6 address bound (has_ip6 must end up 0).
-	if err := dp.InstallULRule(teid, netip.MustParseAddr("10.90.0.20"), netip.Addr{}, ActionForward, counterID, QER{GateOpen: true}); err != nil {
+	if err := dp.InstallULRule(teid, netip.MustParseAddr("10.90.0.20"), netip.Addr{}, ActionForward, counterID, QER{GateOpen: true}, FilterSetRef{}); err != nil {
 		t.Fatalf("InstallULRule: %v", err)
 	}
 
@@ -416,7 +416,7 @@ func TestBPFDownlinkEncapsulationIPv6(t *testing.T) {
 	if err := dp.InitStats(counterID); err != nil {
 		t.Fatalf("InitStats: %v", err)
 	}
-	if err := dp.InstallDL6Rule(ueIP6, DLFilter{}, sgwTEID, mustAddr(h.s5uPeer.ip), mustAddr(h.s5u.ip), ActionForward, counterID, QER{GateOpen: true}, false, 0); err != nil {
+	if err := dp.InstallDL6Rule(ueIP6, DLFilter{}, sgwTEID, mustAddr(h.s5uPeer.ip), mustAddr(h.s5u.ip), ActionForward, counterID, QER{GateOpen: true}, false, 0, FilterSetRef{}); err != nil {
 		t.Fatalf("InstallDL6Rule: %v", err)
 	}
 
@@ -479,7 +479,7 @@ func TestBPFMalformedPacketsAreSafe(t *testing.T) {
 	if err := dp.InitStats(5); err != nil {
 		t.Fatalf("InitStats: %v", err)
 	}
-	if err := dp.InstallULRule(teid, ueIP, netip.Addr{}, ActionForward, 5, QER{GateOpen: true}); err != nil {
+	if err := dp.InstallULRule(teid, ueIP, netip.Addr{}, ActionForward, 5, QER{GateOpen: true}, FilterSetRef{}); err != nil {
 		t.Fatalf("InstallULRule: %v", err)
 	}
 

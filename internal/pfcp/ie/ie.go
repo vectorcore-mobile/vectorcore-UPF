@@ -24,6 +24,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net/netip"
+
+	"vectorcore-upf/internal/ipfilter"
 )
 
 // IE type codes per TS 29.244 Rel-15 Table 8.1.2-1 ("Information Element
@@ -171,16 +173,21 @@ const (
 	OHRDescGTPUUDPIPv4 uint8 = 0 // Table 8.2.64-1: "GTP-U/UDP/IPv4 | 0"
 )
 
-// UP Function Features bit flags per TS 29.244 Rel-15 §8.2.25 Table
-// 8.2.25-1. FTUP is needed from Stage A (F-TEID CHOOSE). HEEU is added
-// Stage F Phase 14 (Header Enrichment of Uplink traffic) — extracted via
-// the document.xml byte-offset method (Phase 13's established fallback for
-// .docx figures python-docx's table API does not surface), table text:
-// "5/ 7 HEEU Sxb, Sxc, N4 Header Enrichment of Uplink traffic is supported
-// by the UP function." — octet 5 bit 7 = 2^(7-1) = 0x40.
+// UPFeatures is the UP Function Features bitmask per TS 29.244 Rel-15
+// §8.2.25: octet 5 in the low byte, octet 6 in the high byte. Figure
+// 8.2.25-1: "5 to 6 | Supported-Features". Feature "o/b" is bit b of
+// octet o, i.e. 2^(b-1) in that octet. Bits extracted from Table 8.2.25-1
+// (FTUP and HEEU via the document.xml byte-offset method in earlier
+// phases; TREU, PDIU and QUOAC for audit C-4, see
+// docs/compliance/c4-final-unit-indication.md).
+type UPFeatures uint16
+
 const (
-	UPFunctionFeaturesFTUP uint8 = 0x10 // Table 8.2.25-1: "5/5 | FTUP | ... F-TEID allocation / release in the UP function is supported" — octet 5 bit 5 = 2^(5-1) = 0x10.
-	UPFunctionFeaturesHEEU uint8 = 0x40 // Table 8.2.25-1: "5/7 | HEEU | ... Header Enrichment of Uplink traffic is supported by the UP function" — octet 5 bit 7 = 2^(7-1) = 0x40.
+	UPFunctionFeaturesFTUP  UPFeatures = 0x0010 // "5/5 | FTUP | ... F-TEID allocation / release in the UP function is supported by the UP function."
+	UPFunctionFeaturesHEEU  UPFeatures = 0x0040 // "5/7 | HEEU | ... Header Enrichment of Uplink traffic is supported by the UP function."
+	UPFunctionFeaturesTREU  UPFeatures = 0x0080 // "5/8 | TREU | ... Traffic Redirection Enforcement in the UP function is supported by the UP function."
+	UPFunctionFeaturesPDIU  UPFeatures = 0x0200 // "6/2 | PDIU | ... Support of PDI optimised signalling in UP function (see clause 5.2.1A.2)."
+	UPFunctionFeaturesQUOAC UPFeatures = 0x0800 // "6/4 | QUOAC | ... The UP function supports being provisioned with the Quota Action to apply when reaching quotas."
 )
 
 // Gate Status values per TS 29.244 Rel-15 §8.2.7 Tables 8.2.7-1 (UL Gate)
@@ -341,24 +348,27 @@ func (i *IE) RecoveryTimeStampValue() (uint32, error) {
 }
 
 // NewUPFunctionFeatures builds a UP Function Features IE per TS 29.244
-// Rel-15 §8.2.25. Type=43. The IE is "Extendable" (§8.1.2: "the IE has a
-// variable number of fields, and has a variable number of octets"), so a
-// 1-byte value covering only octet 5 (all feature bits this phase needs)
-// is spec-legal — Table 8.1.2-1's "Number of Fixed Octets"=1 for this IE
-// reflects that octet 5 is the fixed/minimum portion.
-func NewUPFunctionFeatures(flags uint8) *IE {
-	return &IE{Type: TypeUPFunctionFeatures, Value: []byte{flags}}
+// Rel-15 §8.2.25, type=43, with both Supported-Features octets (Figure
+// 8.2.25-1: "5 to 6 | Supported-Features").
+func NewUPFunctionFeatures(f UPFeatures) *IE {
+	return &IE{Type: TypeUPFunctionFeatures, Value: []byte{byte(f), byte(f >> 8)}}
 }
 
-// UPFunctionFeaturesValue decodes a UP Function Features IE's octet-5 flags.
-func (i *IE) UPFunctionFeaturesValue() (uint8, error) {
+// UPFunctionFeaturesValue decodes a UP Function Features IE. A peer that
+// sends only octet 5 (an older release) supports nothing in octet 6.
+// §8.2.25: "Spare bits shall be ignored by the receiver."
+func (i *IE) UPFunctionFeaturesValue() (UPFeatures, error) {
 	if i.Type != TypeUPFunctionFeatures {
 		return 0, fmt.Errorf("IE type %d is not UP Function Features (%d)", i.Type, TypeUPFunctionFeatures)
 	}
 	if len(i.Value) < 1 {
 		return 0, fmt.Errorf("UP Function Features IE too short")
 	}
-	return i.Value[0], nil
+	f := UPFeatures(i.Value[0])
+	if len(i.Value) >= 2 {
+		f |= UPFeatures(i.Value[1]) << 8
+	}
+	return f, nil
 }
 
 // ── Session-level IE constructors/accessors ─────────────────────────────
@@ -869,76 +879,125 @@ const (
 	sdfFilterFlagBID uint8 = 0x10
 )
 
-// SDFFilter is this project's deliberately scoped-down content for a TS
-// 29.244 §8.2.5 SDF Filter IE: exactly the (protocol, remote port) pair
-// this project already carries end to end elsewhere — internal/gtpv2/tft's
-// Bearer TFT codec (the SMF's static PCC rule -> GTPv2-C encoding) and
-// internal/dataplane/bpf's DLFilter (the UPF's compiled BPF map key). Zero
-// means "match any" for that field, matching DLFilter's own wildcard
-// convention.
+// SDFFilter is a PDI SDF Filter (TS 29.244 Rel-15 §8.2.5) carrying only a
+// Flow Description. §8.2.5: "The Flow Description field, when present,
+// shall be encoded as an OctetString as specified in clause 5.4.2 of 3GPP
+// TS 29.212" — the IPFilterRule text "permit out <proto> from <remote>
+// [ports] to assigned [ports]" (TS 29.212 §5.4.2: "Direction shall be
+// keyword "out"", "The direction "out" indicates that the IPFilterRule
+// "source" parameters correspond to the "remote" parameters in the packet
+// filter and the IPFilterRule "destination" parameters correspond to the
+// "local" (UE end) parameters"). §5.2.1A.2A: the same downlink-form Flow
+// Description is used "regardless of whether the PDR is for matching
+// uplink or downlink traffic"; the UP function swaps it for uplink.
 //
-// This is NOT the full 3GPP Flow Description grammar: §8.2.5 states "The
-// Flow Description field, when present, shall be encoded as an
-// OctetString as specified in clause 5.4.2 of 3GPP TS 29.212" (the
-// IPFilterRule text syntax) — TS 29.212 is not yet a local spec (Stage C
-// sources it for Gx) and PFCP here is an internal SMF<->UPF hop with no
-// external peer to interoperate with, so building a full grammar
-// parser/generator now would be scope creep beyond what this fix-up
-// needs. The IE's real wire container (flags octet + Length of Flow
-// Description + Flow Description octets, all per the actual §8.2.5
-// figure) is still used as specified, with only the FD bit ever set and
-// the Flow Description content being this project's own fixed 3-octet
-// (protocol, remote port) encoding — so a real grammar-compliant Flow
-// Description generator/parser can replace just that content's
-// interpretation later without changing this IE's framing or the PDI's
-// use of it.
+// Zero values mean "any": Protocol 0 is "ip", an invalid Remote is "any",
+// RemotePort 0 is any remote port and LocalPort 0 any local port. A
+// non-zero *PortHigh makes the port a range (RemotePort-RemotePortHigh).
+// Audit C-4 replaced this project's earlier 3-octet binary Flow
+// Description, which was not the §8.2.5 encoding.
 type SDFFilter struct {
-	Protocol   uint8
-	RemotePort uint16
+	Protocol                   uint8
+	Remote                     netip.Prefix
+	RemotePort, RemotePortHigh uint16
+	LocalPort, LocalPortHigh   uint16
+}
+
+// FlowDescription formats f as the TS 29.212 §5.4.2 IPFilterRule text.
+func (f SDFFilter) FlowDescription() string {
+	r := ipfilter.Rule{Action: ipfilter.Permit, Dir: ipfilter.Out, Proto: f.Protocol}
+	if f.Remote.IsValid() {
+		r.Src.Prefix = f.Remote
+	} else {
+		r.Src.Any = true
+	}
+	r.Src.Ports = portRange(f.RemotePort, f.RemotePortHigh)
+	r.Dst.Assigned = true
+	r.Dst.Ports = portRange(f.LocalPort, f.LocalPortHigh)
+	return r.String()
+}
+
+func portRange(lo, hi uint16) []ipfilter.PortRange {
+	if lo == 0 && hi == 0 {
+		return nil
+	}
+	if hi < lo {
+		hi = lo
+	}
+	return []ipfilter.PortRange{{Lo: lo, Hi: hi}}
+}
+
+// SDFFilterFromRule converts one TS 29.212 §5.4.2-shaped rule ("permit
+// out", one port or range per side, local side "assigned" or "any") into
+// an SDFFilter.
+func SDFFilterFromRule(r ipfilter.Rule) (SDFFilter, error) {
+	if r.Action != ipfilter.Permit || r.Dir != ipfilter.Out {
+		return SDFFilter{}, fmt.Errorf("Flow Description must be \"permit out\" (TS 29.212 §5.4.2)")
+	}
+	if len(r.Src.Ports) > 1 || len(r.Dst.Ports) > 1 {
+		return SDFFilter{}, fmt.Errorf("Flow Description port lists are not allowed: one port or range per side (TS 29.212 §5.4.2)")
+	}
+	if r.Dst.Prefix.IsValid() {
+		// TS 29.212 §5.4.2: the destination is the UE end ("assigned").
+		return SDFFilter{}, fmt.Errorf("Flow Description destination must be \"assigned\" or \"any\", not %s", r.Dst.Prefix)
+	}
+	f := SDFFilter{Protocol: r.Proto}
+	if r.Src.Prefix.IsValid() {
+		f.Remote = r.Src.Prefix
+	}
+	if len(r.Src.Ports) == 1 {
+		f.RemotePort = r.Src.Ports[0].Lo
+		if r.Src.Ports[0].Hi != r.Src.Ports[0].Lo {
+			f.RemotePortHigh = r.Src.Ports[0].Hi
+		}
+	}
+	if len(r.Dst.Ports) == 1 {
+		f.LocalPort = r.Dst.Ports[0].Lo
+		if r.Dst.Ports[0].Hi != r.Dst.Ports[0].Lo {
+			f.LocalPortHigh = r.Dst.Ports[0].Hi
+		}
+	}
+	return f, nil
 }
 
 // NewSDFFilter builds an SDF Filter IE per TS 29.244 Rel-15 §8.2.5 Figure
-// 8.2.5-1 — see SDFFilter's doc comment for this project's scoped-down
-// Flow Description content.
+// 8.2.5-1: octet 5 flags (FD only), octet 6 spare, octets 7-8 Length of
+// Flow Description, then the Flow Description.
 func NewSDFFilter(f SDFFilter) *IE {
-	fd := []byte{f.Protocol, byte(f.RemotePort >> 8), byte(f.RemotePort)}
-	v := []byte{sdfFilterFlagFD, byte(len(fd) >> 8), byte(len(fd))}
+	fd := f.FlowDescription()
+	v := []byte{sdfFilterFlagFD, 0, byte(len(fd) >> 8), byte(len(fd))}
 	v = append(v, fd...)
 	return &IE{Type: TypeSDFFilter, Value: v}
 }
 
-// SDFFilterValue decodes an SDF Filter IE built by NewSDFFilter. Rejects
-// (rather than silently ignores) any flag bit or Flow Description length
-// outside this project's supported subset — this parses untrusted PFCP
-// wire input (C20), so every rejection path must be a controlled error,
-// never a panic or an out-of-bounds read.
+// SDFFilterValue decodes an SDF Filter IE. Only the Flow Description form
+// is supported: TTC, SPI, FL and BID are rejected rather than ignored, so
+// a filter is never applied wider than it was provisioned. This parses
+// untrusted PFCP wire input (C20).
 func (i *IE) SDFFilterValue() (SDFFilter, error) {
 	if i.Type != TypeSDFFilter {
 		return SDFFilter{}, fmt.Errorf("IE type %d is not SDF Filter (%d)", i.Type, TypeSDFFilter)
 	}
-	if len(i.Value) < 1 {
-		return SDFFilter{}, fmt.Errorf("SDF Filter IE too short: no flags octet")
+	if len(i.Value) < 4 {
+		return SDFFilter{}, fmt.Errorf("SDF Filter IE too short: %d octets", len(i.Value))
 	}
 	flags := i.Value[0]
 	if flags&sdfFilterFlagFD == 0 {
-		return SDFFilter{}, fmt.Errorf("SDF Filter: FD bit not set (unsupported — this project only builds/parses the Flow-Description form)")
+		return SDFFilter{}, fmt.Errorf("SDF Filter: FD bit not set (only the Flow Description form is supported)")
 	}
 	if flags&(sdfFilterFlagTTC|sdfFilterFlagSPI|sdfFilterFlagFL|sdfFilterFlagBID) != 0 {
 		return SDFFilter{}, fmt.Errorf("SDF Filter: TTC/SPI/FL/BID fields not supported (flags=%#02x)", flags)
 	}
-	if len(i.Value) < 3 {
-		return SDFFilter{}, fmt.Errorf("SDF Filter IE too short: no Length of Flow Description")
-	}
-	fdLen := int(i.Value[1])<<8 | int(i.Value[2])
-	fd := i.Value[3:]
+	fdLen := int(i.Value[2])<<8 | int(i.Value[3])
+	fd := i.Value[4:]
 	if len(fd) < fdLen {
 		return SDFFilter{}, fmt.Errorf("SDF Filter: Flow Description truncated: declared %d, have %d", fdLen, len(fd))
 	}
-	fd = fd[:fdLen]
-	if fdLen != 3 {
-		return SDFFilter{}, fmt.Errorf("SDF Filter: unsupported Flow Description length %d (only this project's fixed 3-octet protocol+port encoding is supported)", fdLen)
+	r, err := ipfilter.Parse(string(fd[:fdLen]))
+	if err != nil {
+		return SDFFilter{}, fmt.Errorf("SDF Filter: %w", err)
 	}
-	return SDFFilter{Protocol: fd[0], RemotePort: uint16(fd[1])<<8 | uint16(fd[2])}, nil
+	return SDFFilterFromRule(r)
 }
 
 // HeaderTypeHTTP is TS 29.244 Rel-15 Table 8.2.67-1's Header Type value
@@ -1123,3 +1182,75 @@ func NewRemoveQER(children ...*IE) *IE { return newGrouped(TypeRemoveQER, childr
 // NOTE: "The IEs which do not need to be modified shall not be included
 // in the Update QER IE."
 func NewUpdateQER(children ...*IE) *IE { return newGrouped(TypeUpdateQER, children...) }
+
+// TypeFailedRuleID — TS 29.244 Rel-15 Table 8.1.2-1: "114 | Failed Rule
+// ID | Extendable / Clause 8.2.80 | p-4"; Figure 8.2.80-1 "Type = 114
+// (decimal)".
+const TypeFailedRuleID uint16 = 114
+
+// Rule ID Type values — Table 8.2.80-1: "PDR | 0", "FAR | 1", "QER | 2",
+// "URR | 3", "BAR | 4". Figure 8.2.80-1 octet 5 is "Spare | Rule ID Type",
+// and "The Rule ID Type shall be encoded as a 5 bits binary integer".
+const (
+	RuleIDTypePDR uint8 = 0
+	RuleIDTypeFAR uint8 = 1
+	RuleIDTypeQER uint8 = 2
+	RuleIDTypeURR uint8 = 3
+	RuleIDTypeBAR uint8 = 4
+
+	ruleIDTypeMask uint8 = 0x1F
+)
+
+// NewFailedRuleID builds a Failed Rule ID IE per TS 29.244 Rel-15 §8.2.80
+// — "It shall identify the Rule which failed to be created or modified."
+// Table 7.5.3.1-1/7.5.5.1-1: C, "This IE shall be included if the Cause IE
+// indicates a rejection due to a rule creation or modification failure."
+// The Rule ID value has the width of the rule's own ID IE ("The length and
+// the value of the Rule ID value field shall be set as specified for the
+// PDR ID, FAR ID, QER ID, URR ID and BAR ID IE types respectively"): PDR
+// ID 2 octets (§8.2.36), FAR/QER/URR ID 4 octets (§8.2.74/§8.2.75/
+// §8.2.54), BAR ID 1 octet (§8.2.57).
+func NewFailedRuleID(ruleType uint8, id uint32) *IE {
+	var val []byte
+	switch ruleType {
+	case RuleIDTypePDR:
+		val = []byte{ruleType, byte(id >> 8), byte(id)}
+	case RuleIDTypeBAR:
+		val = []byte{ruleType, byte(id)}
+	default:
+		val = make([]byte, 5)
+		val[0] = ruleType
+		binary.BigEndian.PutUint32(val[1:], id)
+	}
+	return &IE{Type: TypeFailedRuleID, Value: val}
+}
+
+// FailedRuleIDValue decodes a Failed Rule ID IE into its Rule ID Type and
+// Rule ID value.
+func (i *IE) FailedRuleIDValue() (ruleType uint8, id uint32, err error) {
+	if i.Type != TypeFailedRuleID {
+		return 0, 0, fmt.Errorf("IE type %d is not Failed Rule ID (%d)", i.Type, TypeFailedRuleID)
+	}
+	if len(i.Value) < 1 {
+		return 0, 0, fmt.Errorf("Failed Rule ID IE empty")
+	}
+	ruleType = i.Value[0] & ruleIDTypeMask
+	v := i.Value[1:]
+	switch ruleType {
+	case RuleIDTypePDR:
+		if len(v) < 2 {
+			return 0, 0, fmt.Errorf("Failed Rule ID (PDR) too short: %d bytes", len(i.Value))
+		}
+		return ruleType, uint32(binary.BigEndian.Uint16(v)), nil
+	case RuleIDTypeBAR:
+		if len(v) < 1 {
+			return 0, 0, fmt.Errorf("Failed Rule ID (BAR) too short: %d bytes", len(i.Value))
+		}
+		return ruleType, uint32(v[0]), nil
+	default:
+		if len(v) < 4 {
+			return 0, 0, fmt.Errorf("Failed Rule ID too short: %d bytes", len(i.Value))
+		}
+		return ruleType, binary.BigEndian.Uint32(v), nil
+	}
+}

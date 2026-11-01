@@ -3,6 +3,7 @@ package ie_test
 import (
 	"bytes"
 	"testing"
+	"time"
 
 	"vectorcore-upf/internal/pfcp/ie"
 )
@@ -61,6 +62,10 @@ func TestUsageReportTriggerWireFormat(t *testing.T) {
 		{"VOLTH only", ie.UsageReportTrigger{VolumeThreshold: true}, []byte{0x00, 0x3F, 0x00, 0x02, 0x02, 0x00}},
 		{"VOLQU only", ie.UsageReportTrigger{VolumeQuota: true}, []byte{0x00, 0x3F, 0x00, 0x02, 0x00, 0x01}},
 		{"both", ie.UsageReportTrigger{VolumeThreshold: true, VolumeQuota: true}, []byte{0x00, 0x3F, 0x00, 0x02, 0x02, 0x01}},
+		// Figure 8.2.41-1 octet 6 bit 4 = TERMR -> 0x08.
+		{"TERMR only", ie.UsageReportTrigger{Termination: true}, []byte{0x00, 0x3F, 0x00, 0x02, 0x00, 0x08}},
+		{"all three", ie.UsageReportTrigger{VolumeThreshold: true, VolumeQuota: true, Termination: true}, []byte{0x00, 0x3F, 0x00, 0x02, 0x02, 0x09}},
+		{"none", ie.UsageReportTrigger{}, []byte{0x00, 0x3F, 0x00, 0x02, 0x00, 0x00}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -198,4 +203,40 @@ func TestCreateURRAndUsageReportGrouping(t *testing.T) {
 func parseChildren(t *testing.T, grouped *ie.IE) ([]*ie.IE, error) {
 	t.Helper()
 	return ie.ParseIEs(grouped.Value)
+}
+
+// TestStartEndTimeWireFormat: golden bytes from TS 29.244 Rel-15
+// §8.2.52/§8.2.53 (Type 75/76, 4-octet RFC 5905 seconds since 1900-01-01).
+// 2000-01-01T00:00:00Z is 946684800 Unix seconds; + 2208988800 =
+// 3155673600 = 0xBC17C200 NTP seconds.
+func TestStartEndTimeWireFormat(t *testing.T) {
+	at := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		name   string
+		ie     *ie.IE
+		want   []byte
+		decode func(*ie.IE) (time.Time, error)
+	}{
+		{"Start Time", ie.NewStartTime(at), []byte{0x00, 0x4B, 0x00, 0x04, 0xBC, 0x17, 0xC2, 0x00}, (*ie.IE).StartTimeValue},
+		{"End Time", ie.NewEndTime(at), []byte{0x00, 0x4C, 0x00, 0x04, 0xBC, 0x17, 0xC2, 0x00}, (*ie.IE).EndTimeValue},
+	} {
+		if got := c.ie.Marshal(); !bytes.Equal(got, c.want) {
+			t.Fatalf("%s Marshal = % x, want % x", c.name, got, c.want)
+		}
+		got, err := c.decode(c.ie)
+		if err != nil || !got.Equal(at) {
+			t.Fatalf("%s decode = %v err=%v, want %v", c.name, got, err, at)
+		}
+	}
+	if _, err := (&ie.IE{Type: ie.TypeStartTime, Value: []byte{1, 2}}).StartTimeValue(); err == nil {
+		t.Fatal("truncated Start Time accepted")
+	}
+}
+
+// TestUsageReportDeletionType: Table 7.5.7.2-1 "Usage Report IE Type = 79".
+func TestUsageReportDeletionType(t *testing.T) {
+	got := ie.NewUsageReportDeletion(ie.NewURRID(1)).Marshal()
+	if got[0] != 0x00 || got[1] != 79 {
+		t.Fatalf("type octets = % x, want 00 4f", got[:2])
+	}
 }

@@ -14,7 +14,11 @@
 // functions checked and the field-level citations.
 package message
 
-import "vectorcore-upf/internal/gtpv2/ie"
+import (
+	"fmt"
+
+	"vectorcore-upf/internal/gtpv2/ie"
+)
 
 // ── Create Bearer ──────────────────────────────────────────────────────
 
@@ -80,10 +84,18 @@ func ParseCreateBearerResponse(h Header, ies []*ie.IE) (*CreateBearerResponse, e
 // ── Update Bearer ──────────────────────────────────────────────────────
 
 // MarshalUpdateBearerRequest builds an Update Bearer Request per TS 29.274
-// Rel-15 Table 7.2.15-1: Bearer Contexts is M — verified against
-// vectorcore-sgw's handleUpdateBearer, which forwards Bearer Contexts (and
-// AMBR, if present) verbatim.
-func MarshalUpdateBearerRequest(teid uint32, seq uint32, bearerContexts ...*ie.IE) ([]byte, error) {
+// Rel-15 Table 7.2.15-1: "Bearer Contexts | M | This IE shall contain
+// contexts related to bearers that need QoS/TFT modification ... If there
+// is no QoS/TFT modification, only one IE with this type and instance
+// value shall be included" and "Aggregate Maximum Bit Rate (APN-AMBR) | M
+// | APN-AMBR | AMBR | 0" — audit M-3/M-15; before them it was unused and
+// left out the APN-AMBR, which vectorcore-sgw's ParseUpdateBearerRequest
+// rejects ("missing M-IE APN-AMBR per Table 7.2.15-1"). The SGW relays
+// both verbatim (handleUpdateBearer).
+func MarshalUpdateBearerRequest(teid uint32, seq uint32, apnAMBR *ie.IE, bearerContexts ...*ie.IE) ([]byte, error) {
+	if apnAMBR == nil || apnAMBR.Type != ie.TypeAMBR || len(bearerContexts) == 0 {
+		return nil, fmt.Errorf("message: Update Bearer Request needs the APN-AMBR and at least one Bearer Context (Table 7.2.15-1)")
+	}
 	h := Header{
 		Version:        2,
 		HasTEID:        true,
@@ -91,7 +103,7 @@ func MarshalUpdateBearerRequest(teid uint32, seq uint32, bearerContexts ...*ie.I
 		TEID:           teid,
 		SequenceNumber: seq,
 	}
-	return Marshal(h, bearerContexts)
+	return Marshal(h, append(append([]*ie.IE(nil), bearerContexts...), apnAMBR))
 }
 
 // UpdateBearerResponse is a parsed Update Bearer Response — untrusted
@@ -118,12 +130,27 @@ func ParseUpdateBearerResponse(h Header, ies []*ie.IE) (*UpdateBearerResponse, e
 
 // ── Delete Bearer ──────────────────────────────────────────────────────
 
+// Delete Bearer Request EBI instances — TS 29.274 Rel-15 Table 7.2.9.2-1,
+// IE Type / Ins. columns: "Linked EPS Bearer ID (LBI) | C | If the request
+// corresponds to the bearer deactivation procedure in case all bearers
+// belonging to a PDN connection shall be released ... | EBI | 0" and "EPS
+// Bearer IDs | C | This IE shall be included ... for deleting bearers
+// different from the default one, i.e. for dedicated bearers ... | EBI |
+// 1". vectorcore-sgw's ParseDeleteBearerRequest reads exactly these
+// (instance 0 → LBI, instance 1 → EBIs).
+const (
+	deleteBearerLBIInstance  uint8 = 0
+	deleteBearerEBIsInstance uint8 = 1
+)
+
 // MarshalDeleteBearerRequest builds a Delete Bearer Request per TS 29.274
-// Rel-15 Table 7.2.9.2-1: EBI(s) is the list of dedicated bearers to
-// remove (flat EBI IEs, NOT wrapped in a Bearer Context — verified against
-// vectorcore-sgw's handleDeleteBearer, whose dbReq.EBIs is a []*ie.IE of
-// bare EBI IEs, distinct from the Bearer-Context-wrapped shape every other
-// message in this file uses). ebis must be non-empty.
+// Rel-15 Table 7.2.9.2-1 deleting dedicated bearers: ebis are the EPS
+// Bearer IDs (instance 1; flat EBI IEs, NOT wrapped in a Bearer Context —
+// verified against vectorcore-sgw's handleDeleteBearer). ebis must be
+// non-empty. (Before audit M-2 these were sent at instance 0, which a
+// receiver reads as the LBI — "all bearers belonging to a PDN connection
+// shall be released" — so deleting a dedicated bearer released the whole
+// PDN connection at the MME.)
 func MarshalDeleteBearerRequest(teid uint32, seq uint32, ebis ...uint8) ([]byte, error) {
 	h := Header{
 		Version:        2,
@@ -134,7 +161,28 @@ func MarshalDeleteBearerRequest(teid uint32, seq uint32, ebis ...uint8) ([]byte,
 	}
 	ies := make([]*ie.IE, 0, len(ebis))
 	for _, ebi := range ebis {
-		ies = append(ies, ie.NewEBI(ebi))
+		ies = append(ies, ie.NewEBIInstance(ebi, deleteBearerEBIsInstance))
+	}
+	return Marshal(h, ies)
+}
+
+// MarshalDeleteBearerRequestPDN builds a Delete Bearer Request releasing
+// a whole PDN connection (Table 7.2.9.2-1: LBI, instance 0, "to indicate
+// the default bearer associated with the PDN being disconnected"), with a
+// Cause IE (instance 0) when cause is non-zero — e.g. for an access
+// handover, where the Cause "shall be sent" (see
+// ie.CauseRATChangedFrom3GPPToNon3GPP / CauseAccessChangedFromNon3GPPTo3GPP).
+func MarshalDeleteBearerRequestPDN(teid uint32, seq uint32, lbi uint8, cause uint8) ([]byte, error) {
+	h := Header{
+		Version:        2,
+		HasTEID:        true,
+		MessageType:    MsgTypeDeleteBearerRequest,
+		TEID:           teid,
+		SequenceNumber: seq,
+	}
+	ies := []*ie.IE{ie.NewEBIInstance(lbi, deleteBearerLBIInstance)}
+	if cause != 0 {
+		ies = append(ies, ie.NewCause(cause, 0, 0, 0, nil))
 	}
 	return Marshal(h, ies)
 }

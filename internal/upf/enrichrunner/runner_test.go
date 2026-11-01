@@ -59,7 +59,7 @@ func TestRunner_EnrichesConfiguredFlow(t *testing.T) {
 
 	tx := &fakeTx{}
 	fars := &fakeFARs{byTEID: map[uint32][2]string{0x42: {"X-WAP-Network-Client-MSISDN", "15551234567"}}}
-	r := New(&fakeRx{frames: [][]byte{raw}}, tx, fars, discardLogger())
+	r := New(&fakeRx{frames: [][]byte{raw}}, tx, tx, fars, discardLogger())
 	r.handleFrame(raw)
 
 	if len(tx.written) != 1 {
@@ -83,7 +83,7 @@ func TestRunner_ForwardsUnconfiguredFlowUnmodified(t *testing.T) {
 
 	tx := &fakeTx{}
 	fars := &fakeFARs{byTEID: map[uint32][2]string{}}
-	r := New(&fakeRx{frames: [][]byte{raw}}, tx, fars, discardLogger())
+	r := New(&fakeRx{frames: [][]byte{raw}}, tx, tx, fars, discardLogger())
 	r.handleFrame(raw)
 
 	if len(tx.written) != 1 || !bytes.Equal(tx.written[0], raw) {
@@ -98,7 +98,7 @@ func TestRunner_NonPort80ForwardedUnmodifiedEvenIfConfigured(t *testing.T) {
 	raw := buildTestFrame(t, []byte("irrelevant"), 0x42, 51000, 443, 1000, 2000, 0)
 	tx := &fakeTx{}
 	fars := &fakeFARs{byTEID: map[uint32][2]string{0x42: {"X-Foo", "bar"}}}
-	r := New(&fakeRx{frames: [][]byte{raw}}, tx, fars, discardLogger())
+	r := New(&fakeRx{frames: [][]byte{raw}}, tx, tx, fars, discardLogger())
 	r.handleFrame(raw)
 	if len(tx.written) != 1 || !bytes.Equal(tx.written[0], raw) {
 		t.Fatal("HTTPS-port traffic on a configured TEID must never be touched — trust-boundary requirement from this phase's design")
@@ -115,7 +115,7 @@ func TestRunner_ContinuationSegmentGetsSeqAdjusted(t *testing.T) {
 
 	tx := &fakeTx{}
 	fars := &fakeFARs{byTEID: map[uint32][2]string{0x7: {"X-WAP-Network-Client-MSISDN", "15551234567"}}}
-	r := New(&fakeRx{frames: [][]byte{first}}, tx, fars, discardLogger())
+	r := New(&fakeRx{frames: [][]byte{first}}, tx, tx, fars, discardLogger())
 	r.handleFrame(first)
 
 	enrichedLen := len(tx.written[0]) // rebuilt frame length after the insertion
@@ -146,7 +146,7 @@ func TestRunner_FINEvictsFlowState(t *testing.T) {
 	first := buildTestFrame(t, req, 0x9, 51000, 80, 1000, 2000, 0)
 	tx := &fakeTx{}
 	fars := &fakeFARs{byTEID: map[uint32][2]string{0x9: {"X", "y"}}}
-	r := New(&fakeRx{frames: nil}, tx, fars, discardLogger())
+	r := New(&fakeRx{frames: nil}, tx, tx, fars, discardLogger())
 	r.handleFrame(first)
 
 	key := FlowKey{}
@@ -166,7 +166,7 @@ func TestRunner_FINEvictsFlowState(t *testing.T) {
 func TestRunner_UnparseableFrameForwardedUnmodified(t *testing.T) {
 	raw := []byte{0x01, 0x02, 0x03} // far too short to parse
 	tx := &fakeTx{}
-	r := New(&fakeRx{frames: nil}, tx, &fakeFARs{byTEID: map[uint32][2]string{}}, discardLogger())
+	r := New(&fakeRx{frames: nil}, tx, tx, &fakeFARs{byTEID: map[uint32][2]string{}}, discardLogger())
 	r.handleFrame(raw)
 	if len(tx.written) != 1 || !bytes.Equal(tx.written[0], raw) {
 		t.Fatal("unparseable frame must be forwarded unmodified (fail open), never dropped")
@@ -174,7 +174,7 @@ func TestRunner_UnparseableFrameForwardedUnmodified(t *testing.T) {
 }
 
 func TestRunner_Run_StopsOnRxError(t *testing.T) {
-	r := New(&fakeRx{frames: nil}, &fakeTx{}, &fakeFARs{byTEID: map[uint32][2]string{}}, discardLogger())
+	r := New(&fakeRx{frames: nil}, &fakeTx{}, &fakeTx{}, &fakeFARs{byTEID: map[uint32][2]string{}}, discardLogger())
 	err := r.Run(context.Background())
 	if !errors.Is(err, io.EOF) {
 		t.Fatalf("Run() error = %v, want io.EOF", err)

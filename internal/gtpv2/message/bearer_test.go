@@ -1,6 +1,7 @@
 package message_test
 
 import (
+	"bytes"
 	"net/netip"
 	"testing"
 
@@ -128,7 +129,7 @@ func FuzzParseCreateBearerResponse(f *testing.F) {
 
 func TestMarshalUpdateBearerRequest_Shape(t *testing.T) {
 	bc := ie.NewBearerContext(0, ie.NewEBI(6), ie.NewBearerQoS(0, 0, 0, 1, 0, 0, 0, 0))
-	raw, err := message.MarshalUpdateBearerRequest(0xBBBB, 3, bc)
+	raw, err := message.MarshalUpdateBearerRequest(0xBBBB, 3, ie.NewAMBR(1000, 2000), bc)
 	if err != nil {
 		t.Fatalf("MarshalUpdateBearerRequest: %v", err)
 	}
@@ -191,6 +192,41 @@ func TestMarshalDeleteBearerRequest_FlatEBIsNotBearerContext(t *testing.T) {
 	}
 }
 
+// Golden Delete Bearer Requests derived by hand (rule C14) from TS 29.274
+// Rel-15 §5.1 (header: octet 1 = version 2 | T=1 = 0x48, type 99 = 0x63,
+// Length = octets after the first 4: TEID 4 + Sequence 3 + spare 1 + IEs)
+// and Table 7.2.9.2-1 (EBI IE type 73 = 0x49: LBI at instance 0, EPS
+// Bearer IDs at instance 1; Cause IE type 2, 2 value octets).
+func TestMarshalDeleteBearerRequest_Golden(t *testing.T) {
+	// Dedicated bearers 6 and 7: EPS Bearer IDs, instance 1.
+	want := []byte{0x48, 0x63, 0x00, 0x12, 0x00, 0x00, 0xCC, 0xCC, 0x00, 0x00, 0x09, 0x00,
+		0x49, 0x00, 0x01, 0x01, 0x06,
+		0x49, 0x00, 0x01, 0x01, 0x07}
+	got, err := message.MarshalDeleteBearerRequest(0xCCCC, 9, 6, 7)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("dedicated Delete Bearer Request\n got % x (%v)\nwant % x", got, err, want)
+	}
+	// Whole PDN connection, LBI 5 (instance 0), Cause 10 "Access changed
+	// from Non-3GPP to 3GPP" (instance 0, flags octet 0).
+	want = []byte{0x48, 0x63, 0x00, 0x13, 0x00, 0x00, 0xCC, 0xCC, 0x00, 0x00, 0x09, 0x00,
+		0x49, 0x00, 0x01, 0x00, 0x05,
+		0x02, 0x00, 0x02, 0x00, 0x0A, 0x00}
+	got, err = message.MarshalDeleteBearerRequestPDN(0xCCCC, 9, 5, ie.CauseAccessChangedFromNon3GPPTo3GPP)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("PDN Delete Bearer Request\n got % x (%v)\nwant % x", got, err, want)
+	}
+	// Cause 4 "RAT changed from 3GPP to Non-3GPP" toward an SGW.
+	got, _ = message.MarshalDeleteBearerRequestPDN(0xCCCC, 9, 5, ie.CauseRATChangedFrom3GPPToNon3GPP)
+	if got[len(got)-2] != 0x04 {
+		t.Fatalf("cause octet = %#x, want 0x04", got[len(got)-2])
+	}
+	// No cause: LBI only.
+	got, _ = message.MarshalDeleteBearerRequestPDN(0xCCCC, 9, 5, 0)
+	if len(got) != 12+5 {
+		t.Fatalf("LBI-only request is %d octets, want 17", len(got))
+	}
+}
+
 func TestParseDeleteBearerResponse_RequiresCause(t *testing.T) {
 	h := message.Header{Version: 2, HasTEID: true, MessageType: message.MsgTypeDeleteBearerResponse, TEID: 1, SequenceNumber: 1}
 	if _, err := message.ParseDeleteBearerResponse(h, nil); err == nil {
@@ -213,4 +249,36 @@ func FuzzParseDeleteBearerResponse(f *testing.F) {
 		}
 		_, _ = message.ParseDeleteBearerResponse(hdr, ies)
 	})
+}
+
+// TestMarshalUpdateBearerRequest (audit M-3/M-15): TS 29.274 Table
+// 7.2.15-1 — "Bearer Contexts | M" and "Aggregate Maximum Bit Rate
+// (APN-AMBR) | M | APN-AMBR | AMBR | 0" (vectorcore-sgw's
+// ParseUpdateBearerRequest rejects a request without either); type 97.
+func TestMarshalUpdateBearerRequest(t *testing.T) {
+	bc := ie.NewBearerContext(0, ie.NewEBI(5))
+	raw, err := message.MarshalUpdateBearerRequest(0x77, 9, ie.NewAMBR(3000, 9000), bc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, ies, err := message.Parse(raw)
+	if err != nil || h.MessageType != message.MsgTypeUpdateBearerRequest || h.TEID != 0x77 || h.SequenceNumber != 9 {
+		t.Fatalf("header %+v (%v)", h, err)
+	}
+	a := ie.FindFirst(ies, ie.TypeAMBR)
+	if a == nil || a.Instance != 0 {
+		t.Fatal("no APN-AMBR at instance 0")
+	}
+	if ul, dl, _ := a.AMBRValue(); ul != 3000 || dl != 9000 {
+		t.Fatalf("APN-AMBR %d/%d", ul, dl)
+	}
+	if bcs := ie.FindAll(ies, ie.TypeBearerContext); len(bcs) != 1 || bcs[0].Instance != 0 {
+		t.Fatalf("Bearer Contexts %+v", bcs)
+	}
+	if _, err := message.MarshalUpdateBearerRequest(0x77, 9, nil, bc); err == nil {
+		t.Fatal("accepted without the APN-AMBR")
+	}
+	if _, err := message.MarshalUpdateBearerRequest(0x77, 9, ie.NewAMBR(1, 1)); err == nil {
+		t.Fatal("accepted without a Bearer Context")
+	}
 }

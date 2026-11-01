@@ -128,6 +128,39 @@ const gxDictionaryXML = `<?xml version="1.0" encoding="UTF-8"?>
 			<data type="Enumerated">
 				<item code="0" name="3GPP-GPRS"/>
 				<item code="5" name="3GPP-EPS"/>
+				<item code="6" name="Non-3GPP-EPS"/>
+			</data>
+		</avp>
+
+		<!-- Audit M-2. TS 29.212 Table 5.3.1: "Event-Trigger | 1006 |
+		     5.3.7 | Enumerated | M,V | P"; §5.3.7: "The Event-Trigger AVP
+		     (AVP code 1006) is of type Enumerated." -->
+		<avp name="Event-Trigger" code="1006" must="M,V" may="P" vendor-id="10415">
+			<data type="Enumerated">
+				<item code="2" name="RAT_CHANGE"/>
+				<item code="7" name="IP-CAN_CHANGE"/>
+				<item code="14" name="NO_EVENT_TRIGGERS"/>
+			</data>
+		</avp>
+
+		<!-- TS 29.212 Table 5.3.1: "RAT-Type | 1032 | 5.3.31 | Enumerated |
+		     V | P | M" (must V, must-not M). -->
+		<avp name="RAT-Type" code="1032" must="V" must-not="M" may="P" vendor-id="10415">
+			<data type="Enumerated"/>
+		</avp>
+
+		<!-- TS 29.212 Table 5.3.1: "AN-GW-Address | 1050 | 5.3.49 | Address
+		     | V | P | M". -->
+		<avp name="AN-GW-Address" code="1050" must="V" must-not="M" may="P" vendor-id="10415">
+			<data type="Address"/>
+		</avp>
+
+		<!-- TS 29.273 §5.2.3.9 table row: "AN-Trusted | 1503 | 5.2.3.9 |
+		     Enumerated | M,V | | P"; "TRUSTED (0)", "UNTRUSTED (1)". -->
+		<avp name="AN-Trusted" code="1503" must="M,V" may="P" vendor-id="10415">
+			<data type="Enumerated">
+				<item code="0" name="TRUSTED"/>
+				<item code="1" name="UNTRUSTED"/>
 			</data>
 		</avp>
 
@@ -141,8 +174,22 @@ const gxDictionaryXML = `<?xml version="1.0" encoding="UTF-8"?>
 				<rule avp="Guaranteed-Bitrate-DL" required="false" max="1"/>
 				<rule avp="Bearer-Identifier" required="false" max="1"/>
 				<rule avp="Allocation-Retention-Priority" required="false" max="1"/>
+				<rule avp="APN-Aggregate-Max-Bitrate-UL" required="false" max="1"/>
+				<rule avp="APN-Aggregate-Max-Bitrate-DL" required="false" max="1"/>
 				<rule avp="AVP" required="false"/>
 			</data>
+		</avp>
+
+		<!-- Audit M-3. §5.3.39: "The APN-Aggregate-Max-Bitrate-DL AVP (AVP
+		     code 1040) is of type Unsigned32"; §5.3.40: "The
+		     APN-Aggregate-Max-Bitrate-UL AVP (AVP code 1041) is of type
+		     Unsigned32". Table 5.3.1 flag rules for both: Must "V", May
+		     "P", Should not "M". -->
+		<avp name="APN-Aggregate-Max-Bitrate-DL" code="1040" must="V" must-not="M" may="P" vendor-id="10415">
+			<data type="Unsigned32"/>
+		</avp>
+		<avp name="APN-Aggregate-Max-Bitrate-UL" code="1041" must="V" must-not="M" may="P" vendor-id="10415">
+			<data type="Unsigned32"/>
 		</avp>
 
 		<!-- §5.3.17: "QoS-Class-Identifier AVP (AVP code 1028)... Enumerated...

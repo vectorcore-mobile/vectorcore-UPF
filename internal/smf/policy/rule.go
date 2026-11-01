@@ -9,23 +9,53 @@ package policy
 // APN-AMBR, for a QER that is referenced by all the PDRs of the non-GBR
 // bearers of a PDN connection" — this project's default bearer is always
 // non-GBR, so its single QER's MBR is exactly the APN-AMBR ceiling).
+//
+// As of the local_policy restructure, AMBR is never a standing/always-on
+// per-APN value — it only exists inside a named FallbackPolicy, applied
+// when Gx CCR-I fails and the session's APN opted into that named policy
+// (internal/smf/attach.Establish). A real SMF (confirmed against
+// /usr/src/open5gs, which carries no static AMBR/QCI config anywhere —
+// those values come exclusively from Gx) does not treat a locally
+// configured AMBR ceiling as a standing policy independent of Gx.
 type AMBR struct {
 	UL uint64 // kbps, 0 = unlimited (no local ceiling configured)
 	DL uint64
 }
 
-// Rule is one APN's static PCEF policy, resolved entirely from this SMF's
-// own local config (internal/config/smf.APNConfig) — never from a PCRF
-// (see this package's doc comment). QCI/ARP for the default bearer are
-// NOT part of this Rule: TS 23.401 §4.7.3 places the default bearer's QCI
-// and ARP in "the HSS['s]... 'EPS subscribed QoS profile'", delivered to
-// this SMF verbatim via the SGW's Create Session Request's Bearer QoS IE
-// (already handled since Stage A Phase 2, see internal/smf/session.
-// BearerQoS) — this project does not re-decide them locally, since doing
-// so would mean inventing subscription data this SMF was never given
-// (exactly the PCRF-shaped behavior this phase must not build).
+// EffectiveMBR resolves the QER MBR (kbps) to enforce for a default
+// bearer, given the peer-supplied bearer-level MBR from the Create
+// Session Request's Bearer QoS IE (mbrUL/mbrDL — 0 if the SGW/MME sent
+// none, common for a non-GBR default bearer, see TS 23.401 §4.7.3: bearer
+// MBR/GBR are GBR-bearer concepts, AMBR is what governs non-GBR bearers)
+// and this AMBR's own ceiling. Returns (0, 0, false) if neither source
+// specifies a limit (unlimited — no MBR enforcement action, so the caller
+// must omit the QER's MBR IE per its C conditionality). When both are
+// set, the smaller (stricter) value wins, matching TS 23.401 §4.7.3's
+// "the PDN GW, based on local policy" acting as a cap on the
+// subscribed/peer-signaled value, not a blind override. Only meaningful
+// as part of a FallbackPolicy (see that type's doc comment) — a session
+// with no fallback in effect uses the peer-signaled MBR unmodified.
+func (a AMBR) EffectiveMBR(peerMBRUL, peerMBRDL uint64) (ul, dl uint64, set bool) {
+	ul = capNonZero(peerMBRUL, a.UL)
+	dl = capNonZero(peerMBRDL, a.DL)
+	return ul, dl, ul != 0 || dl != 0
+}
+
+// Rule is one APN's always-on local marking/enrichment configuration,
+// resolved entirely from this SMF's own local config
+// (internal/config/smf.APNConfig) — never from a PCRF (see this package's
+// doc comment). Applied to every session on the APN regardless of Gx
+// status (enabled, disabled, succeeded, or failed) — unlike FallbackPolicy
+// below, which only applies when Gx CCR-I fails. QCI/ARP for the default
+// bearer are NOT part of this Rule: TS 23.401 §4.7.3 places the default
+// bearer's QCI and ARP in "the HSS['s]... 'EPS subscribed QoS profile'",
+// delivered to this SMF verbatim via the SGW's Create Session Request's
+// Bearer QoS IE (already handled since Stage A Phase 2, see
+// internal/smf/session.BearerQoS) — this project does not re-decide them
+// locally, since doing so would mean inventing subscription data this SMF
+// was never given (exactly the PCRF-shaped behavior this phase must not
+// build).
 type Rule struct {
-	AMBR AMBR
 	// DSCPByQCI maps a QCI value to the operator-chosen DSCP (0-63) to
 	// mark packets on bearers using that QCI, both on the outer GTP-U
 	// transport header (TS 29.244 §8.2.12 Transport Level Marking IE,
@@ -34,17 +64,12 @@ type Rule struct {
 	// not define a Sxb IE for inner/subscriber-payload marking), on the
 	// inner subscriber IP packet. A QCI absent from this map gets no
 	// marking of either kind — this project ships no built-in QCI->DSCP
-	// defaults (see DSCPForQCI's doc comment).
+	// defaults (see DSCPForQCI's doc comment). Orthogonal to the
+	// local_policy fallback mechanism: marking needs to happen based on
+	// whatever QCI is actually in use on a bearer, regardless of whether
+	// that QCI came from Gx or a FallbackPolicy, so it stays a standalone
+	// always-on per-APN lookup rather than living inside FallbackPolicy.
 	DSCPByQCI map[uint8]uint8
-
-	// DedicatedBearer is this APN's static dedicated-bearer trigger (Stage
-	// B Phase 8), or nil if this APN never creates one. Per this phase's
-	// documented scope cut, at most one dedicated bearer per APN/session
-	// is supported — the SMF always requests it right after a session's
-	// default bearer is established (see internal/smf/gtpc.Handler), never
-	// in response to any dynamic trigger (no Gx, no PCRF — the same hard
-	// boundary as Phase 7's local policy engine).
-	DedicatedBearer *DedicatedBearerRule
 
 	// HeaderEnrichment is this APN's static header-enrichment rule (Stage F
 	// Phase 14), or the zero value (Enabled=false) if this APN never
@@ -55,7 +80,37 @@ type Rule struct {
 	// to insert; that is this project's own config surface, matching
 	// Cisco StarOS's xheader-format/charging-action model design
 	// discussed for this phase (a named header + a source attribute).
+	// Also always-on/independent of the local_policy fallback mechanism —
+	// unrelated to what happens when Gx fails.
 	HeaderEnrichment HeaderEnrichmentRule
+}
+
+// FallbackPolicy is a named local policy profile an APN can opt into for
+// use when Gx CCR-I fails (internal/config/smf's `local_policy` map,
+// referenced by an APN's `fallback_local_policy`). Not a standing/always-
+// on policy the way Rule above is — this only takes effect inside
+// internal/smf/attach.Establish's Gx-CCR-I-failure branch, and only when
+// the session's APN named a FallbackPolicy at all (the default, an APN
+// with no fallback_local_policy set, is unconditional rejection —
+// Cause=System Failure — unchanged from the prior "no fallback" decision).
+//
+// Design settled directly with the user: modeled in spirit on RFC 4006
+// §5.7's Credit-Control-Failure-Handling (CCFH) AVP ("may be received from
+// the Diameter home AAA server, from the credit-control server, or may be
+// configured locally" — CONTINUE/TERMINATE/RETRY_AND_TERMINATE), but this
+// is this project's own simpler, local-only mechanism — it does not
+// negotiate or receive a CCFH value from the PCRF/OCS, it is purely a
+// local operator opt-in per APN. Confirmed against /usr/src/open5gs (a
+// real reference SMF) that a standing/always-on local PCC config
+// independent of Gx is not how a real SMF behaves — this narrower,
+// explicitly-opt-in-per-APN, Gx-failure-only mechanism is what remains of
+// Stage B's original static PCC design after that finding.
+type FallbackPolicy struct {
+	AMBR AMBR
+	// DedicatedBearer is this fallback policy's dedicated-bearer trigger,
+	// or nil if using this policy never creates one. It becomes one PCC
+	// rule (DedicatedBearerRule.Rule) bound like a Gx rule (audit M-15).
+	DedicatedBearer *DedicatedBearerRule
 }
 
 // HeaderEnrichmentRule is one APN's static header-enrichment specification
@@ -136,23 +191,6 @@ type DedicatedBearerRule struct {
 func (r Rule) DSCPForQCI(qci uint8) (uint8, bool) {
 	d, ok := r.DSCPByQCI[qci]
 	return d, ok
-}
-
-// EffectiveMBR resolves the QER MBR (kbps) to enforce for a default
-// bearer, given the peer-supplied bearer-level MBR from the Create
-// Session Request's Bearer QoS IE (mbrUL/mbrDL — 0 if the SGW/MME sent
-// none, common for a non-GBR default bearer, see TS 23.401 §4.7.3: bearer
-// MBR/GBR are GBR-bearer concepts, AMBR is what governs non-GBR bearers)
-// and this Rule's local APN-AMBR ceiling. Returns (0, 0, false) if
-// neither source specifies a limit (unlimited — no MBR enforcement
-// action, so the caller must omit the QER's MBR IE per its C
-// conditionality). When both are set, the smaller (stricter) value wins,
-// matching TS 23.401 §4.7.3's "the PDN GW, based on local policy" acting
-// as a cap on the subscribed/peer-signaled value, not a blind override.
-func (r Rule) EffectiveMBR(peerMBRUL, peerMBRDL uint64) (ul, dl uint64, set bool) {
-	ul = capNonZero(peerMBRUL, r.AMBR.UL)
-	dl = capNonZero(peerMBRDL, r.AMBR.DL)
-	return ul, dl, ul != 0 || dl != 0
 }
 
 // capNonZero returns the smaller of peer/local when both are non-zero,

@@ -25,6 +25,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"vectorcore-upf/internal/panicguard"
 	"vectorcore-upf/internal/pfcp/message"
 )
 
@@ -140,6 +141,8 @@ func (c *Conn) Serve(ctx context.Context) error {
 		case c.dispatchSem <- struct{}{}:
 			go func() {
 				defer func() { <-c.dispatchSem }()
+				// Audit M-9: one bad packet must not take the SMF or UPF down.
+				defer panicguard.Recover(c.log, "PFCP packet", "from", addr)
 				c.dispatch(addr, pkt)
 			}()
 		default:
@@ -280,13 +283,8 @@ func (c *Conn) Send(ctx context.Context, addr *net.UDPAddr, raw []byte) ([]byte,
 		if _, err := c.conn.WriteToUDP(raw, addr); err != nil {
 			return nil, fmt.Errorf("PFCP send: %w", err)
 		}
-		select {
-		case res := <-result:
-			return res.raw, res.err
-		case <-tCtx.Done():
-			return nil, ctx.Err()
-		case <-time.After(c.t1):
-			// retransmit
+		if raw, done, err := awaitResponse(ctx, tCtx, result, c.t1, reqHdr.SequenceNumber); done {
+			return raw, err
 		}
 	}
 	return nil, fmt.Errorf("PFCP: no response after %d attempts (seq=%d)", c.n1, reqHdr.SequenceNumber)
@@ -316,4 +314,28 @@ func (c *Conn) AllocSeq() uint32 {
 // Close shuts down the connection.
 func (c *Conn) Close() error {
 	return c.conn.Close()
+}
+
+// awaitResponse waits one retransmission interval for the response to
+// request seq. done=false means the interval passed: retransmit.
+// deliverResponse posts the response and then cancels tCtx, so both can
+// be ready at once; the response wins. Before (found during audit M-9),
+// Send could return (nil, nil) for an answered request.
+func awaitResponse(ctx, tCtx context.Context, result <-chan pendingResult, interval time.Duration, seq uint32) (raw []byte, done bool, err error) {
+	select {
+	case res := <-result:
+		return res.raw, true, res.err
+	case <-tCtx.Done():
+		select {
+		case res := <-result:
+			return res.raw, true, res.err
+		default:
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, true, err
+		}
+		return nil, true, fmt.Errorf("PFCP: transaction seq=%d cancelled", seq)
+	case <-time.After(interval):
+		return nil, false, nil
+	}
 }

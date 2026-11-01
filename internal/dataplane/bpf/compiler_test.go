@@ -94,8 +94,8 @@ func TestPlanSession_DualStackDownlinkCompilesTwoOps(t *testing.T) {
 	if v6.ueIP != wantV6 {
 		t.Errorf("v6 dlOp.ueIP: got %s, want %s", v6.ueIP, wantV6)
 	}
-	if v4.counterID != v6.counterID {
-		t.Errorf("v4/v6 dlOps for the same PDR should share one counter: got %d and %d", v4.counterID, v6.counterID)
+	if v4.pdrID != v6.pdrID {
+		t.Errorf("v4/v6 dlOps for the same PDR should carry the same PDR ID (and so share one counter): got %d and %d", v4.pdrID, v6.pdrID)
 	}
 	if v4.sgwTEID != 0xCAFEBABE || v6.sgwTEID != 0xCAFEBABE {
 		t.Errorf("both dlOps should carry the shared FAR's sgwTEID: v4=%#x v6=%#x", v4.sgwTEID, v6.sgwTEID)
@@ -345,40 +345,6 @@ func TestPlanSession_MissingFAR_FailsSafeToDrop(t *testing.T) {
 	}
 }
 
-func TestPlanSession_Remove(t *testing.T) {
-	sess := testSession()
-	plan := planSession(sess, netip.MustParseAddr("192.0.2.1"))
-	plan.remove = true
-	if !plan.remove {
-		t.Fatal("remove flag not set")
-	}
-	// Removal reuses the same install-time ops (teid/ueIP keys); apply()
-	// branches on plan.remove to call Remove* instead of Install*/Init*.
-	if len(plan.ul) != 1 || len(plan.dl) != 1 {
-		t.Fatalf("remove plan ops: ul=%d dl=%d, want 1/1", len(plan.ul), len(plan.dl))
-	}
-}
-
-// TestRuleCounterID_DeterministicAndDistinct locks in the property the
-// compiler depends on: the same (SEID, PDR ID) always yields the same
-// counter ID (so RemoveSession can find what InstallSession created), and
-// different PDRs don't collide.
-func TestRuleCounterID_DeterministicAndDistinct(t *testing.T) {
-	a1 := ruleCounterID(0x1122334455667788, 1)
-	a1again := ruleCounterID(0x1122334455667788, 1)
-	if a1 != a1again {
-		t.Errorf("not deterministic: %d != %d", a1, a1again)
-	}
-	a2 := ruleCounterID(0x1122334455667788, 2)
-	if a1 == a2 {
-		t.Errorf("PDR 1 and PDR 2 within the same session collided: both %d", a1)
-	}
-	b1 := ruleCounterID(0x99AABBCCDDEEFF00, 1)
-	if a1 == b1 {
-		t.Errorf("PDR 1 in two different sessions collided: both %d", a1)
-	}
-}
-
 func TestActionFromApply(t *testing.T) {
 	if got := actionFromApply(pfcpie.ApplyActionFORW); got != ActionForward {
 		t.Errorf("FORW: got %d, want ActionForward", got)
@@ -422,8 +388,8 @@ func TestPlanSession_NilSession(t *testing.T) {
 // downlink FAR, exercising Gate/MBR/DSCP compilation.
 func testSessionWithQER(gate pfcpie.GateStatus, hasMBR bool, mbr pfcpie.BitRate, hasMarking bool, dscp uint8) *pfcpserver.Session {
 	sess := testSession()
-	sess.PDRs[1].QERID = 1
-	sess.PDRs[2].QERID = 1
+	sess.PDRs[1].QERIDs = []uint32{1}
+	sess.PDRs[2].QERIDs = []uint32{1}
 	sess.QERs = map[uint32]*pfcpserver.QER{
 		1: {ID: 1, Gate: gate, HasMBR: hasMBR, MBR: mbr},
 	}
@@ -463,19 +429,19 @@ func TestPlanSession_QERGateIsPerDirection(t *testing.T) {
 func TestPlanSession_QERMBRPerDirection(t *testing.T) {
 	sess := testSessionWithQER(pfcpie.GateStatus{UL: pfcpie.GateOpen, DL: pfcpie.GateOpen}, true, pfcpie.BitRate{UL: 1000, DL: 2000}, false, 0)
 	plan := planSession(sess, netip.MustParseAddr("192.0.2.1"))
-	if got := plan.ul[0].qer.MBRKbps; got != 1000 {
-		t.Errorf("uplink qer.MBRKbps = %d, want 1000 (QER's UL component)", got)
+	if got := refMBR(plan.ul[0].qers); got != 1000 {
+		t.Errorf("uplink MBR = %d, want 1000 (QER's UL component)", got)
 	}
-	if got := plan.dl[0].qer.MBRKbps; got != 2000 {
-		t.Errorf("downlink qer.MBRKbps = %d, want 2000 (QER's DL component)", got)
+	if got := refMBR(plan.dl[0].qers); got != 2000 {
+		t.Errorf("downlink MBR = %d, want 2000 (QER's DL component)", got)
 	}
 }
 
 func TestPlanSession_QERNoMBR_Unlimited(t *testing.T) {
 	sess := testSessionWithQER(pfcpie.GateStatus{UL: pfcpie.GateOpen, DL: pfcpie.GateOpen}, false, pfcpie.BitRate{}, false, 0)
 	plan := planSession(sess, netip.MustParseAddr("192.0.2.1"))
-	if plan.ul[0].qer.MBRKbps != 0 {
-		t.Errorf("uplink qer.MBRKbps = %d, want 0 (no MBR IE = unlimited)", plan.ul[0].qer.MBRKbps)
+	if refMBR(plan.ul[0].qers) != 0 {
+		t.Errorf("uplink MBR = %d, want 0 (no MBR IE = unlimited)", refMBR(plan.ul[0].qers))
 	}
 }
 
@@ -503,15 +469,15 @@ func TestPlanSession_TransportLevelMarking_OuterAndInner(t *testing.T) {
 }
 
 func TestPlanSession_NoQERAssociated_DefaultsOpenUnmarked(t *testing.T) {
-	// A PDR with QERID==0 (pre-Phase-7 shape, or a session with no QoS
+	// A PDR with no QER IDs (pre-Phase-7 shape, or a session with no QoS
 	// concept at all) must compile exactly as before Phase 7: open gate,
 	// unlimited, unmarked.
 	sess := testSession()
 	plan := planSession(sess, netip.MustParseAddr("192.0.2.1"))
-	if !plan.ul[0].qer.GateOpen || plan.ul[0].qer.MBRKbps != 0 || plan.ul[0].qer.DSCPEnabled {
+	if !plan.ul[0].qer.GateOpen || refMBR(plan.ul[0].qers) != 0 || plan.ul[0].qer.DSCPEnabled {
 		t.Errorf("no-QER uplink default = %+v, want open/unlimited/unmarked", plan.ul[0].qer)
 	}
-	if !plan.dl[0].qer.GateOpen || plan.dl[0].qer.MBRKbps != 0 || plan.dl[0].qer.DSCPEnabled || plan.dl[0].innerDSCPEnabled {
+	if !plan.dl[0].qer.GateOpen || refMBR(plan.dl[0].qers) != 0 || plan.dl[0].qer.DSCPEnabled || plan.dl[0].innerDSCPEnabled {
 		t.Errorf("no-QER downlink default = qer=%+v innerDSCPEnabled=%v, want open/unlimited/unmarked", plan.dl[0].qer, plan.dl[0].innerDSCPEnabled)
 	}
 }
@@ -568,4 +534,12 @@ func TestPlanSession_DefaultAndDedicatedBearer_DistinctDLFilters(t *testing.T) {
 	if plan.dl[0].filter == plan.dl[1].filter {
 		t.Errorf("default and dedicated bearer DL ops compiled to the same filter %+v — they would collide on one BPF map entry", plan.dl[0].filter)
 	}
+}
+
+// refMBR is the MBR of a rule's only policing QER, or 0 for none.
+func refMBR(refs []qerRef) uint32 {
+	if len(refs) == 0 {
+		return 0
+	}
+	return refs[0].mbrKbps
 }

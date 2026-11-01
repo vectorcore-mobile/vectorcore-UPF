@@ -279,7 +279,17 @@ func (c *Client) handleAAA(_ diam.Conn, m *diam.Message) {
 		c.log.Warn("s6b: received AAA with no matching pending request", "hop_by_hop_id", m.Header.HopByHopID)
 		return
 	}
-	ch <- m
+	// Audit M-17: a second answer for the same Hop-by-Hop Identifier
+	// (one already taken, its channel full) has no outstanding request
+	// left — RFC 6733 §3: "An answer message that is received with an
+	// unknown Hop-by-Hop Identifier MUST be discarded." A blocking send
+	// here hung the handler, and go-diameter waits for its handlers
+	// before closing the connection.
+	select {
+	case ch <- m:
+	default:
+		c.log.Warn("s6b: duplicate answer discarded", "hop_by_hop_id", m.Header.HopByHopID, "end_to_end_id", m.Header.EndToEndID)
+	}
 }
 
 func (c *Client) decodeAAA(m *diam.Message, sessionID string) (*AAAResult, error) {

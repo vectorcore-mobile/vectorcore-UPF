@@ -348,11 +348,22 @@ func buildGPDUFrame(srcMAC, dstMAC net.HardwareAddr, srcIP, dstIP net.IP, teid u
 }
 
 func buildGPDUFrameWithTOS(srcMAC, dstMAC net.HardwareAddr, srcIP, dstIP net.IP, tos uint8, teid uint32, innerTPDU []byte) []byte {
-	gtp := make([]byte, 8)
-	gtp[0] = 0x30 // version=1<<5(0x20) | PT=1<<4(0x10), E/S/PN=0
-	gtp[1] = 255  // GTPU_G_PDU
-	binary.BigEndian.PutUint16(gtp[2:4], uint16(len(innerTPDU)))
+	return buildGPDUFrameWithOptional(srcMAC, dstMAC, srcIP, dstIP, tos, 0, teid, nil, innerTPDU)
+}
+
+// buildGPDUFrameWithOptional is buildGPDUFrameWithTOS with the S/PN/E
+// flags in flags (octet 1 bits 3-1, TS 29.281 §5.1 Figure 5.1-1) and
+// optional = octets 9-12 plus any extension headers (audit H-5). The
+// Length field counts them (§5.1: "The Sequence Number, the N-PDU Number
+// or any Extension headers shall be considered to be part of the
+// payload").
+func buildGPDUFrameWithOptional(srcMAC, dstMAC net.HardwareAddr, srcIP, dstIP net.IP, tos, flags uint8, teid uint32, optional, innerTPDU []byte) []byte {
+	gtp := make([]byte, 8, 8+len(optional))
+	gtp[0] = 0x30 | flags // version=1<<5(0x20) | PT=1<<4(0x10) | E/S/PN
+	gtp[1] = 255          // GTPU_G_PDU
+	binary.BigEndian.PutUint16(gtp[2:4], uint16(len(optional)+len(innerTPDU)))
 	binary.BigEndian.PutUint32(gtp[4:8], teid)
+	gtp = append(gtp, optional...)
 
 	udpPayload := append(append([]byte{}, gtp...), innerTPDU...)
 	udpLen := 8 + len(udpPayload)

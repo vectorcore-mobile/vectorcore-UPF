@@ -9,6 +9,7 @@ package pfcpserver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -16,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"vectorcore-upf/internal/panicguard"
 	"vectorcore-upf/internal/pfcp/ie"
 	"vectorcore-upf/internal/pfcp/message"
 	"vectorcore-upf/internal/pfcp/transport"
@@ -34,13 +36,15 @@ type PDR struct {
 	UEIPv6             netip.Addr // Stage E Phase 13: the same PDR's IPv6 address, when the session is IPv6/IPv4v6
 	OuterHeaderRemoval bool
 	FARID              uint32
-	// QERID is this PDR's associated QER (Table 7.5.2.2-1's QER ID, C:
-	// "present if a QoS enforcement or QoS marking action shall be
-	// applied to packets matching this PDR" — Stage B Phase 7). 0 means
-	// no QER is associated (0 is never a QER function's own valid QER ID
-	// per this codebase's allocation, which starts at 1 — see
-	// internal/smf/dataplane).
-	QERID uint32
+	// QERIDs are this PDR's associated QERs (Table 7.5.2.2-1's QER ID, C:
+	// "This IE shall be present if a QoS enforcement or QoS marking action
+	// shall be applied to packets matching this PDR. When present, this IE
+	// shall contain the QER IDs to be associated to the PDR. Several IEs
+	// within the same IE type may be present to represent a list of QERs
+	// to be associated to the PDR." — Stage B Phase 7; a list since audit
+	// M-3, e.g. a bearer QER and the session's APN-AMBR QER). Empty means
+	// no QER is associated.
+	QERIDs []uint32
 	// HasSDFFilter/SDFFilter is the PDI's optional SDF Filter (Table
 	// 7.5.2.2-2's SDF Filter, O: "If present, this IE shall identify the
 	// SDF filter to match for the incoming packet" — Stage B Phase 8's
@@ -56,6 +60,34 @@ type PDR struct {
 	// URR is associated (0 is never a valid URR ID in this codebase's
 	// allocation, same convention as QERID above).
 	URRID uint32
+	// HasQFI/QFI (Stage G Phase 15, N4) is the PDI's optional QFI, Table
+	// 7.5.2.2-2, O: "If present, this IE shall identify the QoS Flow
+	// Identifier to match for the incoming packet" — 5GC uplink QoS flow
+	// binding verification (TS 29.244 §5.2.1). Not usable via any access
+	// front-end yet (no N1/N2 exists) — see internal/pfcp/ie/n4.go's
+	// package doc comment.
+	HasQFI bool
+	QFI    uint8
+	// TrafficEndpointID/HasTrafficEndpoint (audit C-4) is the PDI's
+	// Traffic Endpoint ID (Table 7.5.2.2-2, C: "This IE may be present if
+	// the UP function has indicated the support of PDI optimization"). The
+	// PDR's LocalTEID is then the Traffic Endpoint's, owned by the
+	// Traffic Endpoint (TS 29.244 §5.2.1A.2), not by this PDR.
+	HasTrafficEndpoint bool
+	TrafficEndpointID  uint8
+}
+
+// TrafficEndpoint is a PDI optimization Traffic Endpoint (TS 29.244
+// Rel-15 §5.2.1A.2, Table 7.5.2.7-1; audit C-4): information common to
+// several PDRs, here the UPF-allocated local F-TEID that later PDRs share.
+// §5.2.1A.2: "If F-TEID allocation is performed in the UP function, the
+// UP function shall allocate and store the F-TEID associated to the
+// Traffic Endpoint."
+type TrafficEndpoint struct {
+	ID        uint8
+	LocalTEID uint32 // 0 if the Create Traffic Endpoint carried no Local F-TEID
+	UEIP      netip.Addr
+	UEIPv6    netip.Addr
 }
 
 // QER is this UPF's stored view of one QoS Enforcement Rule, per TS
@@ -70,6 +102,15 @@ type QER struct {
 	// been authorized for the QER".
 	HasGBR bool
 	GBR    ie.BitRate
+	// HasQFI/QFI (Stage G Phase 15, N4) per TS 29.244 Rel-15 Table
+	// 7.5.2.5-1's "QoS flow identifier" row (IE type QFI), C: "This IE
+	// shall be present if the QoS flow identifier shall be inserted by
+	// the UP function" — 5GC downlink QoS flow marking (TS 29.244
+	// §5.2.1: "the CP function may provide QFI in a QER for downlink
+	// marking"). Not usable via any access front-end yet (no N1/N2
+	// exists) — see internal/pfcp/ie/n4.go's package doc comment.
+	HasQFI bool
+	QFI    uint8
 }
 
 // FAR is this UPF's stored view of one Forwarding Action Rule, per TS
@@ -112,6 +153,15 @@ type FAR struct {
 	// the enrichment proxy instead of the normal fast forwarding path.
 	HasHeaderEnrichment bool
 	HeaderEnrichment    ie.HeaderEnrichment
+	// HasRedirect/Redirect (audit C-4) is the Forwarding Parameters'
+	// Redirect Information (Table 7.5.2.3-2, C: "This IE shall be present
+	// if the UP function is required to enforce traffic redirection
+	// towards a redirect destination provided by the CP function"; TS
+	// 29.244 §5.4.7). internal/dataplane/bpf.Compiler compiles an uplink
+	// PDR using such a FAR to the HTTP redirect action, answered by
+	// internal/upf/redirect.
+	HasRedirect bool
+	Redirect    ie.RedirectInformation
 }
 
 // Session is one PFCP session's full state, keyed by this UPF's own SEID
@@ -129,6 +179,9 @@ type Session struct {
 	// URRs (Stage C Phase 10) is this session's Usage Reporting Rules,
 	// keyed by URR ID.
 	URRs map[uint32]*URR
+	// TrafficEndpoints (audit C-4) is this session's PDI optimization
+	// Traffic Endpoints, keyed by Traffic Endpoint ID.
+	TrafficEndpoints map[uint8]*TrafficEndpoint
 	// CPPFCPReportAddr is the SMF's PFCP UDP source address observed on
 	// this session's own Session Establishment Request — used to
 	// originate an async Session Report Request (this Session has no live
@@ -146,30 +199,67 @@ type Session struct {
 // 29.244 Rel-15 Table 7.5.2.4-1 (Stage C Phase 10). Scope cut per
 // internal/pfcp/ie/urr.go's package doc comment: volume-only measurement,
 // Volume Threshold/Quota only (no time/event-based reporting).
+//
+// Measurement arithmetic follows TS 29.244 Rel-15 §5.2.2.3.1 (see
+// docs/compliance/charging-usage-reporting-fixes.md):
+//   - Usage is measured "since the last usage report": "Upon generating a
+//     usage report for a URR towards the CP function, the UP function
+//     shall: - reset its ongoing measurement counts for the related URR".
+//     ReportBaselineUL/DL hold the BPF counter values at that reset.
+//   - The Volume Threshold is checked against usage since the last report.
+//   - A Volume Quota is checked against usage since QuotaBaseline, which
+//     is the last report point at the moment the quota was provisioned —
+//     NOTE 1: "The UP function determines when to send its next usage
+//     report to the CP function by deducting from the newly provisioned
+//     threshold or quota the traffic it has forwarded since its last usage
+//     report." A later threshold report does not move it (Annex C.2.1.1
+//     step 3: after the 90 Mbyte threshold report, "The UP function
+//     continues to pass on traffic until reaching the Volume Quota (i.e.
+//     an extra 10 Mbytes of traffic can be passed on)").
 type URR struct {
 	ID uint32
 	// HasThreshold/Threshold and HasQuota/Quota are this URR's configured
-	// Volume Threshold/Quota (Table 7.5.2.4-1's C conditions — present iff
-	// volume-based measurement is used and reporting/quota-provisioning
-	// is requested; this project always sends both together, see
-	// internal/smf/dataplane.Provision's Create URR construction).
+	// Volume Threshold/Quota (Table 7.5.2.4-1's C conditions).
 	HasThreshold bool
 	Threshold    ie.Volume
 	HasQuota     bool
 	Quota        ie.Volume
-	// BaselineBytes is the cumulative BPF counter value (uplink+downlink)
-	// at the time this URR was created or last had its quota reset — the
-	// measurement/report only ever covers usage since this baseline, not
-	// the BPF counter's own lifetime total (which persists across
-	// multiple URR quota periods for the same session).
-	BaselineBytes uint64
-	// Reported is set once this quota period's threshold/quota crossing
-	// has already triggered a Session Report Request, so the polling loop
-	// doesn't send a duplicate for the same crossing on its next tick.
-	Reported bool
-	// NextURSEQN is this URR's next Usage Report sequence number
-	// (§8.2.71 — "shall uniquely identify the Usage Report for the URR"),
-	// a simple per-URR monotonic counter.
+	// ReportBaselineUL/DL are the URR's uplink/downlink BPF counter totals
+	// at the last usage report (or URR creation).
+	ReportBaselineUL, ReportBaselineDL uint64
+	// RetiredUL/RetiredDL are the final counter values of PDRs that
+	// referenced this URR and have been removed (Remove PDR in a Session
+	// Modification — a dedicated bearer's release, or the old access leg's
+	// uplink PDR after an access handover, audit M-2). urrCounts adds them
+	// in, so the URR's totals never go backwards and the traffic a removed
+	// PDR carried since the last report is still measured — §5.2.2.3.1:
+	// the UP function reports "the traffic usage ... since the last usage
+	// report".
+	RetiredUL, RetiredDL uint64
+	// QuotaBaseline is the URR's total counter value from which the
+	// current Quota is measured (see the type doc comment).
+	QuotaBaseline uint64
+	// QuotaExhausted is set once usage since QuotaBaseline reaches Quota:
+	// §5.2.2.2.1 "the Volume Quota IE, to request the UP function to stop
+	// forwarding packets ... when the measured traffic reaches the quota".
+	// It is PFCP-level state (rule C21); internal/dataplane/bpf.Compiler
+	// derives a DROP action for every PDR associated with an exhausted
+	// URR. Cleared only by a new Volume Quota in an Update URR.
+	QuotaExhausted bool
+	// QuotaActionFARID (audit C-4) is the URR's FAR ID for Quota Action
+	// (Table 7.5.2.4-1/7.5.4.4), 0 if none: "the identifier of the
+	// substitute FAR the UP function shall apply, for the traffic
+	// associated to this URR, when exhausting any of these quotas"
+	// (§5.2.2.2.1). internal/dataplane/bpf.Compiler compiles an exhausted
+	// URR's PDRs with this FAR instead of DROP.
+	QuotaActionFARID uint32
+	// LastReportAt is when the current measurement period started — the
+	// next usage report's Start Time (Table 7.5.8.3-1/7.5.7.2-1).
+	LastReportAt time.Time
+	// NextURSEQN is this URR's next Usage Report sequence number —
+	// §5.2.2.3.1: "The UR-SEQN ... shall be set to "0" for the first Usage
+	// Report and incremented for every subsequent Usage Report generated
+	// by the UP function for the URR." Only read/advanced under s.mu.
 	NextURSEQN uint32
 }
 
@@ -193,7 +283,7 @@ func buildURRFromCreateURR(curr *ie.IE) (*URR, error) {
 	if err != nil {
 		return nil, err
 	}
-	u := &URR{ID: urrID}
+	u := &URR{ID: urrID, LastReportAt: time.Now()}
 	if thIE := ie.Find(children, ie.TypeVolumeThreshold); thIE != nil {
 		v, err := thIE.VolumeThresholdValue()
 		if err != nil {
@@ -209,6 +299,25 @@ func buildURRFromCreateURR(curr *ie.IE) (*URR, error) {
 		}
 		u.HasQuota = true
 		u.Quota = v
+		// §5.2.2.3.1: "At receiving a new quota with value set to zero,
+		// the UP function shall: - apply the FAR identified in the FAR ID
+		// for Quota Action IE ..., otherwise ... stop forwarding" — at
+		// once (audit C-4: an OCS answer with no granted units). Nothing
+		// has been measured yet, so there is no usage to report.
+		u.QuotaExhausted = v.HasTotal && v.Total == 0
+	}
+	if farIE := ie.Find(children, ie.TypeFARID); farIE != nil {
+		// Table 7.5.2.4-1: "FAR ID for Quota Action | C | This IE may be
+		// present if the Volume Quota IE ... is provisioned in the URR and
+		// the UP Function indicated support of the Quota Action feature."
+		if !u.HasQuota {
+			return nil, fmt.Errorf("Create URR: FAR ID for Quota Action without a Volume Quota (Table 7.5.2.4-1)")
+		}
+		id, err := farIE.FARIDValue()
+		if err != nil {
+			return nil, fmt.Errorf("Create URR FAR ID for Quota Action: %w", err)
+		}
+		u.QuotaActionFARID = id
 	}
 	return u, nil
 }
@@ -222,10 +331,17 @@ type Server struct {
 	seids      *seid.Allocator
 
 	mu         sync.Mutex
-	associated map[string]struct{} // peer addr strings with an active PFCP Association
-	sessions   map[uint64]*Session // by UP-SEID
+	associated map[string]*association // by the CP function's PFCP address (addr.String())
+	sessions   map[uint64]*Session     // by UP-SEID
 
 	compiler DataplaneCompiler // nil until SetCompiler is called (Stage A Phase 4)
+	// compileMu is the session-mutation lock: every operation that changes
+	// a session (establishment commit, modification, deletion, URR
+	// polling) and every dataplane programming call holds it, so
+	// mutations never interleave and each compile reflects the newest PFCP
+	// state (rule C21). s.mu still guards the maps for readers (Session,
+	// All, metrics) and is taken inside compileMu, never around it.
+	compileMu sync.Mutex
 
 	// stats/statsRuleCounterID (Stage C Phase 10) back PollURRs/
 	// RunURRPolling — nil until SetStatsReader is called, see that
@@ -251,6 +367,37 @@ type Server struct {
 	supportedNetworkInstances map[string]struct{}
 }
 
+// RuleFailure is the error a DataplaneCompiler returns when it could not
+// program one specific rule — so the PFCP response can carry the Failed
+// Rule ID that Cause "Rule creation/modification Failure" requires (TS
+// 29.244 Rel-15 Table 7.5.3.1-1/7.5.5.1-1). RuleType is an
+// ie.RuleIDType* value.
+type RuleFailure struct {
+	RuleType uint8
+	RuleID   uint32
+	Err      error
+}
+
+func (e *RuleFailure) Error() string {
+	return fmt.Sprintf("rule type %d id %d: %v", e.RuleType, e.RuleID, e.Err)
+}
+
+func (e *RuleFailure) Unwrap() error { return e.Err }
+
+// dataplaneRejection maps a dataplane programming error to the PFCP
+// rejection: Cause 73 "Rule creation/modification Failure" ("a received
+// Rule failed to be stored and be applied in the UP function", Table
+// 8.2.1-1) with its required Failed Rule ID when the failing rule is
+// known; otherwise Cause 77 "System failure" ("a system error
+// condition"), which needs no Failed Rule ID.
+func dataplaneRejection(err error) (uint8, []*ie.IE) {
+	var rf *RuleFailure
+	if errors.As(err, &rf) {
+		return ie.CauseRuleCreationFailure, []*ie.IE{ie.NewFailedRuleID(rf.RuleType, rf.RuleID)}
+	}
+	return ie.CauseSystemFailure, nil
+}
+
 // DataplaneCompiler is the seam between this PFCP server's authoritative
 // PDR/FAR session state and whatever actually forwards packets (Stage A
 // Phase 4: the XDP/eBPF dataplane in internal/dataplane/bpf). Per rule
@@ -259,25 +406,59 @@ type Server struct {
 // interface is defined here (the consumer) rather than in the bpf package
 // so pfcpserver has no compile-time dependency on BPF specifics.
 //
-// Install/Update/Remove are called synchronously after the corresponding
-// PFCP operation has already succeeded and this server's own session map
-// has already been updated/removed — an error here does not roll back the
-// PFCP-level response (the CP function has already been told the session
-// exists; a dataplane-programming failure is a fast-path outage for that
-// session, logged, not a protocol-level failure). This mirrors
-// vectorcore-sgw's own PFCP-success-then-best-effort-dataplane-sync
-// ordering.
+// Install/Update are called before the PFCP change is committed, under
+// compileMu, and an error rejects the PFCP request (audit H-4): an
+// establishment or modification the dataplane cannot apply is answered
+// with Cause "Rule creation/modification Failure" (with the Failed Rule ID
+// from a RuleFailure) or "System failure", and the previous state is kept.
+// Remove is called after the PFCP session is gone; its error is logged.
 type DataplaneCompiler interface {
 	InstallSession(sess *Session) error
 	UpdateSession(sess *Session) error
 	RemoveSession(sess *Session) error
 }
 
+// HasLocalTEID reports whether t is a local F-TEID of a PFCP session on
+// this UPF: every uplink PDR's TEID is allocated from s.teids (the PDI
+// F-TEID CHOOSE path), and freed when the PDR or session is removed. The
+// GTP-U endpoint uses it to decide that "no EPS Bearer context ... exists"
+// for a G-PDU (TS 29.281 §7.3.1, audit C-5) from PFCP state, which is
+// authoritative (rule C21). Safe for concurrent use.
+func (s *Server) HasLocalTEID(t uint32) bool { return s.teids.InUse(t) }
+
 // SetCompiler installs the dataplane compiler. Must be called before any
 // PFCP session traffic arrives to take effect for that traffic; safe to
 // call once at startup (not safe for concurrent use with itself).
 func (s *Server) SetCompiler(c DataplaneCompiler) {
+	s.mu.Lock()
 	s.compiler = c
+	s.mu.Unlock()
+}
+
+// dataplane returns the installed compiler (or nil) under s.mu, for
+// callers about to program it outside the lock.
+func (s *Server) dataplane() DataplaneCompiler {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.compiler
+}
+
+// resyncDataplaneLocked recompiles upSEID's current PFCP state into the
+// dataplane. The caller must hold compileMu. A session that no longer
+// exists is skipped.
+func (s *Server) resyncDataplaneLocked(upSEID uint64) error {
+	s.mu.Lock()
+	sess, ok := s.sessions[upSEID]
+	var snap *Session
+	if ok {
+		snap = copySession(sess)
+	}
+	compiler := s.compiler
+	s.mu.Unlock()
+	if !ok || compiler == nil {
+		return nil
+	}
+	return compiler.UpdateSession(snap)
 }
 
 // StatsReader reads a BPF rule's packet/byte counters by counter ID —
@@ -292,8 +473,9 @@ type StatsReader interface {
 	ReadStats(counterID uint32) (packets, bytes uint64, ok bool)
 }
 
-// RuleCounterIDFunc computes the same counter ID the dataplane compiler
-// used to install a PDR's stats entry — implemented by bpf.RuleCounterID.
+// RuleCounterIDFunc returns the counter ID the dataplane compiler
+// allocated for a PDR's stats entry (0 if none) — implemented by
+// bpf.Compiler.CounterID.
 type RuleCounterIDFunc func(upSEID uint64, pdrID uint16) uint32
 
 // SetStatsReader installs the dataplane's byte-counter reader and counter-
@@ -333,112 +515,258 @@ func (s *Server) RunURRPolling(ctx context.Context, interval time.Duration) {
 	}
 }
 
-// PollURRs is one polling pass (Stage C Phase 10): for every session's
-// every URR with a configured Volume Quota, sum the BPF byte counters
-// (internal/upf/metrics.StatsReader, via SetStatsReader) of every PDR
-// referencing that URR since URR.BaselineBytes (Stage C Phase 10b fixed a
-// real bug here: BaselineBytes was documented but never actually
-// subtracted before that phase — see
-// docs/compliance/phase10b-gy-ocs-client.md), and — the first time
-// cumulative usage-since-baseline reaches the Quota — send a PFCP Session
-// Report Request (Usage Report Trigger = VOLQU) to the CP function. Quota
-// renewal after a report (a CCA-U-granted new quota from Gy) is handled
-// by applyUpdateURR/handleSessionModification's Update URR path (Stage C
-// Phase 10b), which resets both BaselineBytes and Reported — see
-// docs/compliance/phase10b-gy-ocs-client.md. Remaining documented scope
-// cut: this project does not separately fire Volume Threshold (this
-// project's Create URR always sets Threshold == Quota, so a distinct
-// pre-warning report would be redundant with the Quota report).
-// No-ops entirely if SetStatsReader/SetConn were never called (nil
-// dependency = feature inert, matching DataplaneCompiler).
+// PollURRs is one polling pass (Stage C Phase 10) over every session's
+// URRs, applying TS 29.244 Rel-15 §5.2.2.2.1/§5.2.2.3.1 (see URR's doc
+// comment for the measurement arithmetic):
+//   - usage since the last report reaching the Volume Threshold generates
+//     a usage report (trigger VOLTH) and resets the measurement;
+//   - usage since QuotaBaseline reaching the Volume Quota marks the URR
+//     QuotaExhausted (the dataplane then drops its PDRs' traffic) and —
+//     only when no Volume Threshold is provisioned — generates a usage
+//     report (trigger VOLQU): "When both a Volume (or Time) Threshold and
+//     a Volume (or Time) Quota are provisioned, the UP function shall send
+//     a usage report only when reaching the Volume (or Time) Threshold;
+//     when subsequently reaching the Volume (or Time) Quota, the UP
+//     function shall stop forwarding packets ... without sending a new
+//     usage report to the CP function."
+//
+// All URR state (baselines, UR-SEQN, exhaustion) changes under s.mu; the
+// Session Report Requests and dataplane recompiles happen after it is
+// released. Enforcement granularity is the polling interval. No-ops
+// entirely if SetStatsReader/SetConn were never called.
 func (s *Server) PollURRs(ctx context.Context) {
+	s.compileMu.Lock()
 	s.mu.Lock()
-	stats := s.stats
-	ruleCounterID := s.statsRuleCounterID
-	conn := s.conn
-	if stats == nil || ruleCounterID == nil || conn == nil {
+	if s.stats == nil || s.statsRuleCounterID == nil || s.conn == nil {
 		s.mu.Unlock()
+		s.compileMu.Unlock()
 		return
 	}
+	conn := s.conn
+	now := time.Now()
 	type pending struct {
-		sess  *Session
-		urr   *URR
-		total uint64
+		sess   *Session
+		report *ie.IE
+		urrID  uint32
+		total  uint64
 	}
 	var toReport []pending
+	var recompile []uint64
 	for _, sess := range s.sessions {
+		exhausted := false
 		for _, urr := range sess.URRs {
-			if !urr.HasQuota || urr.Reported {
+			ul, dl, ok := s.urrCounts(sess, urr)
+			if !ok {
 				continue
 			}
-			var rawTotal uint64
-			for _, pdr := range sess.PDRs {
-				if pdr.URRID != urr.ID {
-					continue
-				}
-				counterID := ruleCounterID(sess.UPSEID, pdr.ID)
-				_, byteCount, ok := stats.ReadStats(counterID)
-				if ok {
-					rawTotal += byteCount
+			if ul < urr.ReportBaselineUL || dl < urr.ReportBaselineDL {
+				// A counter went backwards (its PDR was removed and
+				// re-created): restart the measurement rather than
+				// report an unsigned underflow.
+				urr.ReportBaselineUL, urr.ReportBaselineDL = ul, dl
+				urr.QuotaBaseline = ul + dl
+				continue
+			}
+			if urr.QuotaExhausted {
+				// Measurement stops with forwarding (§5.2.2.2.1 NOTE 7:
+				// URRs of a PDR whose traffic is dropped "need also to
+				// stop their measurements"); the next report comes with
+				// the next quota. Audit C-4: a zero threshold under a
+				// zero quota would otherwise report on every poll.
+				continue
+			}
+			sinceReport := (ul - urr.ReportBaselineUL) + (dl - urr.ReportBaselineDL)
+			var trigger ie.UsageReportTrigger
+			if urr.HasThreshold && urr.Threshold.HasTotal && sinceReport >= urr.Threshold.Total {
+				trigger.VolumeThreshold = true
+			}
+			if urr.HasQuota && urr.Quota.HasTotal && !urr.QuotaExhausted && ul+dl >= urr.QuotaBaseline && ul+dl-urr.QuotaBaseline >= urr.Quota.Total {
+				urr.QuotaExhausted = true
+				exhausted = true
+				if !urr.HasThreshold {
+					trigger.VolumeQuota = true
 				}
 			}
-			// total is usage *since this URR's current quota period
-			// began* (BaselineBytes — set at Create URR, and reset by
-			// each Update URR/Gy quota renewal, Stage C Phase 10b), not
-			// the BPF counter's own lifetime total, which persists across
-			// quota periods for the same session (URR.BaselineBytes's own
-			// doc comment). rawTotal is monotonically non-decreasing and
-			// BaselineBytes is only ever set to a rawTotal snapshot, so
-			// this cannot underflow.
-			total := rawTotal - urr.BaselineBytes
-			if total >= urr.Quota.Total {
-				urr.Reported = true // mark under s.mu, before releasing it
-				toReport = append(toReport, pending{sess: sess, urr: urr, total: total})
+			if !trigger.VolumeThreshold && !trigger.VolumeQuota {
+				continue
 			}
+			report := s.takeUsageReport(urr, ul, dl, trigger, now, ie.NewUsageReport)
+			toReport = append(toReport, pending{sess: sess, report: report, urrID: urr.ID, total: sinceReport})
+		}
+		if exhausted {
+			recompile = append(recompile, sess.UPSEID)
 		}
 	}
 	s.mu.Unlock()
 
+	for _, upSEID := range recompile {
+		s.log.Info("PFCP: Volume Quota exhausted — dataplane stops forwarding for the URR's PDRs", "up_seid", upSEID)
+		if err := s.resyncDataplaneLocked(upSEID); err != nil {
+			s.log.Error("PFCP: dataplane compiler failed to apply quota exhaustion", "up_seid", upSEID, "error", err)
+		}
+	}
+	s.compileMu.Unlock()
 	// Send outside s.mu — Session Report Request is a network round trip
-	// (conn.Send waits for the Response), matching every other phase's
-	// "no I/O while holding the session lock" discipline.
+	// (conn.Send waits for the Response).
 	for _, p := range toReport {
-		s.sendUsageReport(ctx, conn, p.sess, p.urr, p.total)
+		s.sendUsageReport(ctx, conn, p.sess, p.report, p.urrID, p.total)
 	}
 }
 
-func (s *Server) sendUsageReport(ctx context.Context, conn *transport.Conn, sess *Session, urr *URR, totalBytes uint64) {
-	if sess.CPPFCPReportAddr == nil {
-		s.log.Warn("PFCP: URR quota reached but no CP report address stored, cannot send Session Report Request",
-			"up_seid", sess.UPSEID, "urr_id", urr.ID)
+// RedirectTarget is what internal/upf/redirect needs to answer an
+// uplink HTTP request on a redirect rule (audit C-4): the effective
+// uplink FAR's Redirect Information and the downlink GTP-U peer.
+type RedirectTarget struct {
+	Redirect ie.RedirectInformation
+	PeerTEID uint32
+	PeerIPv4 netip.Addr
+}
+
+// RedirectTarget looks up, from PFCP state (rule C21), the redirect for
+// the session whose uplink rule is on teid: the uplink PDR without an
+// SDF Filter on that TEID, whose effective FAR — its own, or once its URR
+// has exhausted the Volume Quota, the FAR ID for Quota Action
+// (§5.2.2.2.1) — carries Redirect Information; and the Outer Header
+// Creation of the session's downlink PDR (without an SDF Filter) FAR.
+func (s *Server) RedirectTarget(teid uint32) (RedirectTarget, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, sess := range s.sessions {
+		var ul, dl *PDR
+		for _, p := range sess.PDRs {
+			if p.HasSDFFilter {
+				continue
+			}
+			switch {
+			case p.SourceInterface == ie.InterfaceAccess && p.LocalTEID == teid:
+				if ul == nil || p.Precedence < ul.Precedence {
+					ul = p
+				}
+			case p.SourceInterface == ie.InterfaceCore:
+				if dl == nil || p.Precedence < dl.Precedence {
+					dl = p
+				}
+			}
+		}
+		if ul == nil {
+			continue
+		}
+		far := sess.FARs[ul.FARID]
+		if u := sess.URRs[ul.URRID]; ul.URRID != 0 && u != nil && u.QuotaExhausted {
+			far = sess.FARs[u.QuotaActionFARID]
+		}
+		if far == nil || !far.HasRedirect || dl == nil {
+			return RedirectTarget{}, false
+		}
+		dlFAR := sess.FARs[dl.FARID]
+		if dlFAR == nil || !dlFAR.HasOHC || dlFAR.OHCDesc != ie.OHCDescGTPUUDPIPv4 {
+			return RedirectTarget{}, false
+		}
+		return RedirectTarget{Redirect: far.Redirect, PeerTEID: dlFAR.OHCTEID, PeerIPv4: dlFAR.OHCIPv4}, true
+	}
+	return RedirectTarget{}, false
+}
+
+// reportZeroQuota sends the usage report a zero Volume Quota requires
+// (audit C-4). TS 29.244 Rel-15 §5.2.2.3.1: "At receiving a new quota with
+// value set to zero, the UP function shall: - apply the FAR identified in
+// the FAR ID for Quota Action IE if the CP function has provisioned it,
+// otherwise the UP function shall stop forwarding packets ..., and -
+// report in a usage report the network resources usage measurement since
+// the last usage report for that URR." The quota action itself was
+// applied by the modification that set the quota. Sent in the background:
+// the caller has already answered the Session Modification Request.
+func (s *Server) reportZeroQuota(upSEID uint64, urrIDs []uint32) {
+	s.mu.Lock()
+	sess, ok := s.sessions[upSEID]
+	conn := s.conn
+	if !ok || conn == nil {
+		s.mu.Unlock()
 		return
 	}
-	seqn := urr.NextURSEQN
-	urr.NextURSEQN++
-	usageReport := ie.NewUsageReport(
+	type pending struct {
+		report *ie.IE
+		urrID  uint32
+		total  uint64
+	}
+	var out []pending
+	now := time.Now()
+	for _, id := range urrIDs {
+		urr, ok := sess.URRs[id]
+		if !ok {
+			continue
+		}
+		ul, dl, ok := s.urrCounts(sess, urr)
+		if !ok || ul < urr.ReportBaselineUL || dl < urr.ReportBaselineDL {
+			continue
+		}
+		total := (ul - urr.ReportBaselineUL) + (dl - urr.ReportBaselineDL)
+		out = append(out, pending{s.takeUsageReport(urr, ul, dl, ie.UsageReportTrigger{VolumeQuota: true}, now, ie.NewUsageReport), id, total})
+	}
+	s.mu.Unlock()
+	if len(out) == 0 {
+		return
+	}
+	panicguard.Go(s.log, "zero-quota usage report", func() {
+		for _, p := range out {
+			s.sendUsageReport(context.Background(), conn, sess, p.report, p.urrID, p.total)
+		}
+	})
+}
+
+// takeUsageReport builds one Usage Report for urr from its current
+// counters and, per §5.2.2.3.1, resets its measurement: UR-SEQN advances,
+// the report baseline moves to the current counters, and the next
+// measurement period starts now. newReport selects the message-specific
+// Usage Report IE type (80 in a Session Report Request, 79 in a Session
+// Deletion Response). Must be called with s.mu held (or on a session no
+// longer reachable from s.sessions).
+func (s *Server) takeUsageReport(urr *URR, ul, dl uint64, trigger ie.UsageReportTrigger, now time.Time, newReport func(...*ie.IE) *ie.IE) *ie.IE {
+	upUL, upDL := ul-urr.ReportBaselineUL, dl-urr.ReportBaselineDL
+	report := newReport(
 		ie.NewURRID(urr.ID),
-		ie.NewURSEQN(seqn),
-		ie.NewUsageReportTrigger(ie.UsageReportTrigger{VolumeQuota: true}),
-		ie.NewVolumeMeasurement(ie.Volume{HasTotal: true, Total: totalBytes}),
+		ie.NewURSEQN(urr.NextURSEQN),
+		ie.NewUsageReportTrigger(trigger),
+		ie.NewStartTime(urr.LastReportAt),
+		ie.NewEndTime(now),
+		// §5.2.2.3.1: "For the volume-based measurement method, the UP
+		// function shall include all the counters (Total, Uplink and
+		// Downlink) of the URR in the Volume Measurement IE".
+		ie.NewVolumeMeasurement(ie.Volume{HasTotal: true, Total: upUL + upDL, HasUL: true, UL: upUL, HasDL: true, DL: upDL}),
 	)
+	urr.NextURSEQN++
+	urr.ReportBaselineUL, urr.ReportBaselineDL = ul, dl
+	urr.LastReportAt = now
+	return report
+}
+
+// sendUsageReport sends one already-built Usage Report in a PFCP Session
+// Report Request. It reads only fields of sess that never change after
+// establishment (CPSEID, CPPFCPReportAddr, UPSEID), so it needs no lock.
+func (s *Server) sendUsageReport(ctx context.Context, conn *transport.Conn, sess *Session, report *ie.IE, urrID uint32, totalBytes uint64) {
+	if sess.CPPFCPReportAddr == nil {
+		s.log.Warn("PFCP: usage report due but no CP report address stored, cannot send Session Report Request",
+			"up_seid", sess.UPSEID, "urr_id", urrID)
+		return
+	}
 	seq := conn.AllocSeq()
-	raw, err := message.MarshalSessionReportRequest(seq, sess.CPSEID, ie.NewReportTypeUsageReport(), []*ie.IE{usageReport})
+	raw, err := message.MarshalSessionReportRequest(seq, sess.CPSEID, ie.NewReportTypeUsageReport(), []*ie.IE{report})
 	if err != nil {
-		s.log.Error("PFCP: failed to marshal Session Report Request", "up_seid", sess.UPSEID, "urr_id", urr.ID, "error", err)
+		s.log.Error("PFCP: failed to marshal Session Report Request", "up_seid", sess.UPSEID, "urr_id", urrID, "error", err)
 		return
 	}
 	respRaw, err := conn.Send(ctx, sess.CPPFCPReportAddr, raw)
 	if err != nil {
-		s.log.Warn("PFCP: Session Report Request failed", "up_seid", sess.UPSEID, "urr_id", urr.ID, "to", sess.CPPFCPReportAddr, "error", err)
+		s.log.Warn("PFCP: Session Report Request failed", "up_seid", sess.UPSEID, "urr_id", urrID, "to", sess.CPPFCPReportAddr, "error", err)
 		return
 	}
 	resp, err := message.ParseSessionReportResponse(respRaw)
 	if err != nil {
-		s.log.Warn("PFCP: failed to parse Session Report Response", "up_seid", sess.UPSEID, "urr_id", urr.ID, "error", err)
+		s.log.Warn("PFCP: failed to parse Session Report Response", "up_seid", sess.UPSEID, "urr_id", urrID, "error", err)
 		return
 	}
 	cause, _ := resp.Cause.CauseValue()
-	s.log.Info("PFCP: Session Report Request (Volume Quota exhausted) sent", "up_seid", sess.UPSEID, "urr_id", urr.ID, "total_bytes", totalBytes, "cause", cause)
+	s.log.Info("PFCP: Session Report Request (usage report) sent", "up_seid", sess.UPSEID, "urr_id", urrID, "total_bytes", totalBytes, "cause", cause)
 }
 
 // SetSupportedNetworkInstances installs the set of Network Instance
@@ -489,7 +817,7 @@ func New(nodeIP netip.Addr, recoveryTS uint32, log *slog.Logger) *Server {
 		recoveryTS: recoveryTS,
 		teids:      teid.NewAllocator(),
 		seids:      seid.NewAllocator(),
-		associated: make(map[string]struct{}),
+		associated: make(map[string]*association),
 		sessions:   make(map[uint64]*Session),
 	}
 }
@@ -556,6 +884,7 @@ func copySession(sess *Session) *Session {
 	cp.PDRs = make(map[uint16]*PDR, len(sess.PDRs))
 	for id, pdr := range sess.PDRs {
 		p := *pdr
+		p.QERIDs = append([]uint32(nil), pdr.QERIDs...)
 		cp.PDRs[id] = &p
 	}
 	cp.FARs = make(map[uint32]*FAR, len(sess.FARs))
@@ -572,6 +901,11 @@ func copySession(sess *Session) *Session {
 	for id, urr := range sess.URRs {
 		u := *urr
 		cp.URRs[id] = &u
+	}
+	cp.TrafficEndpoints = make(map[uint8]*TrafficEndpoint, len(sess.TrafficEndpoints))
+	for id, te := range sess.TrafficEndpoints {
+		t := *te
+		cp.TrafficEndpoints[id] = &t
 	}
 	return cp
 }
@@ -600,6 +934,10 @@ func (s *Server) handleHeartbeat(conn *transport.Conn, addr *net.UDPAddr, raw []
 		s.log.Warn("PFCP: failed to parse Heartbeat Request", "from", addr, "error", err)
 		return
 	}
+	// TS 29.244 Rel-15 §6.2.2.2: "A CP function or UP function shall be
+	// prepared to receive an Heartbeat Request at any time (even from
+	// unknown peers) and it shall reply with an Heartbeat Response." The
+	// reply goes first, whatever the Recovery Time Stamp says.
 	resp, err := message.MarshalHeartbeatResponse(req, s.recoveryTS)
 	if err != nil {
 		s.log.Error("PFCP: failed to marshal Heartbeat Response", "error", err)
@@ -608,6 +946,26 @@ func (s *Server) handleHeartbeat(conn *transport.Conn, addr *net.UDPAddr, raw []
 	if err := conn.Reply(addr, resp); err != nil {
 		s.log.Warn("PFCP: failed to send Heartbeat Response", "to", addr, "error", err)
 	}
+	if ts, err := req.RecoveryTimeStamp.RecoveryTimeStampValue(); err == nil {
+		s.observeRecoveryTS(addr.String(), ts)
+	}
+}
+
+// association is one PFCP Association with a CP function. TS 29.244
+// Rel-15 §6.2.6.2.2: the UP function "shall store the Node ID of the CP
+// function as the identifier of the PFCP association". Sessions belong to
+// the association through Session.CPPFCPReportAddr (the same address key,
+// audit H-9).
+type association struct {
+	nodeID string // Node ID IE, as a string
+	addr   *net.UDPAddr
+	// recoveryTS is the CP function's remote Recovery Time Stamp (TS
+	// 23.007 §19A: kept "in volatile memory" for each peer), first from
+	// the Association Setup Request, then from Heartbeat Request/Response.
+	recoveryTS uint32
+	// unreachableSince is when this UP function's Heartbeat Requests to the
+	// CP function started going unanswered; zero while it answers.
+	unreachableSince time.Time
 }
 
 func (s *Server) handleAssociationSetup(conn *transport.Conn, addr *net.UDPAddr, raw []byte) {
@@ -616,13 +974,40 @@ func (s *Server) handleAssociationSetup(conn *transport.Conn, addr *net.UDPAddr,
 		s.log.Warn("PFCP: failed to parse Association Setup Request", "from", addr, "error", err)
 		return
 	}
+	nodeID := nodeIDString(req.NodeID)
+	ts, _ := req.RecoveryTimeStamp.RecoveryTimeStampValue()
+	// Audit H-1. TS 29.244 Rel-15 Table 7.4.4.1-1 NOTE (and TS 23.007
+	// §19A): "A PFCP function that receives a PFCP Association Setup
+	// Request shall proceed with - establishing the PFCP association and
+	// - deleting the existing PFCP association and associated PFCP
+	// sessions, if a PFCP association was already established for the
+	// Node ID received in the request, regardless of the Recovery
+	// Timestamp received in the request." An association from the same
+	// address under another Node ID is replaced the same way: the address
+	// owns the sessions.
 	s.mu.Lock()
-	s.associated[addr.String()] = struct{}{}
+	var stale []string
+	for key, a := range s.associated {
+		if a.nodeID == nodeID || key == addr.String() {
+			stale = append(stale, key)
+		}
+	}
+	s.mu.Unlock()
+	for _, key := range stale {
+		if n := s.dropAssociation(key); n > 0 {
+			s.log.Warn("PFCP: Association Setup for an existing association — its sessions deleted", "from", addr, "node_id", nodeID, "sessions", n)
+		}
+	}
+	s.mu.Lock()
+	s.associated[addr.String()] = &association{nodeID: nodeID, addr: addr, recoveryTS: ts}
 	s.mu.Unlock()
 
 	resp, err := message.MarshalAssociationSetupResponse(
 		req, ie.CauseRequestAccepted, ie.NewNodeIDIPv4(s.nodeIP), s.recoveryTS,
-		ie.NewUPFunctionFeatures(ie.UPFunctionFeaturesFTUP|ie.UPFunctionFeaturesHEEU),
+		// Audit C-4 adds TREU (Redirect Information in a FAR), PDIU
+		// (Traffic Endpoints) and QUOAC (FAR ID for Quota Action).
+		ie.NewUPFunctionFeatures(ie.UPFunctionFeaturesFTUP|ie.UPFunctionFeaturesHEEU|
+			ie.UPFunctionFeaturesTREU|ie.UPFunctionFeaturesPDIU|ie.UPFunctionFeaturesQUOAC),
 	)
 	if err != nil {
 		s.log.Error("PFCP: failed to marshal Association Setup Response", "error", err)
@@ -632,7 +1017,197 @@ func (s *Server) handleAssociationSetup(conn *transport.Conn, addr *net.UDPAddr,
 		s.log.Warn("PFCP: failed to send Association Setup Response", "to", addr, "error", err)
 		return
 	}
-	s.log.Info("PFCP: association established", "peer", addr)
+	s.log.Info("PFCP: association established", "peer", addr, "node_id", nodeID)
+}
+
+// nodeIDString renders a Node ID IE as the association identifier: the
+// IPv4 address when it is one, otherwise the raw value (FQDN or IPv6).
+func nodeIDString(n *ie.IE) string {
+	if a, err := n.NodeIDIPv4Value(); err == nil {
+		return a.String()
+	}
+	return fmt.Sprintf("%x", n.Value)
+}
+
+// observeRecoveryTS applies TS 23.007 Rel-15 §19A to a Recovery Time
+// Stamp received from the CP function at key in a Heartbeat Request or
+// Response:
+//   - "If no previous value was stored, the Recovery Time Stamp value
+//     received ... shall be stored";
+//   - "If the value ... previously stored ... is smaller than the Recovery
+//     Time Stamp value received ..., this indicates that the entity that
+//     sent the Heartbeat Request or Response messages has restarted" —
+//     and §17.1A.3: "When a PGW-U detects that a peer PFCP entity in the
+//     PGW-C has restarted, the PGW-U shall delete all session contexts
+//     affected by the restart". The association goes with them: the
+//     restarted CP function has lost it and must set up a new one;
+//   - "If the value ... previously stored ... is larger ..., this
+//     indicates a possible race condition ... The received ... new
+//     Recovery Time Stamp value shall be discarded and an error may be
+//     logged."
+//
+// A peer with no association has nothing to compare against or delete.
+func (s *Server) observeRecoveryTS(key string, ts uint32) {
+	s.mu.Lock()
+	a, ok := s.associated[key]
+	var prev uint32
+	if ok {
+		prev = a.recoveryTS
+		if prev == 0 {
+			a.recoveryTS = ts
+		}
+	}
+	s.mu.Unlock()
+	switch {
+	case !ok || prev == 0 || ts == prev:
+	case ts > prev:
+		n := s.dropAssociation(key)
+		s.log.Warn("PFCP: CP function restarted (newer Recovery Time Stamp) — its sessions and association deleted", "peer", key, "previous", prev, "received", ts, "sessions", n)
+	default:
+		s.log.Error("PFCP: older Recovery Time Stamp from CP function discarded", "peer", key, "stored", prev, "received", ts)
+	}
+}
+
+// dropAssociation removes the association at key and deletes every PFCP
+// session it owns, returning how many. Each session is torn down as a
+// Session Deletion would tear it down (TEIDs, SEID, dataplane), except
+// that no usage is reported: the CP function that would receive it has
+// restarted or is unreachable.
+func (s *Server) dropAssociation(key string) int {
+	s.compileMu.Lock()
+	defer s.compileMu.Unlock()
+	s.mu.Lock()
+	delete(s.associated, key)
+	var gone []*Session
+	for seid, sess := range s.sessions {
+		if sess.CPPFCPReportAddr != nil && sess.CPPFCPReportAddr.String() == key {
+			delete(s.sessions, seid)
+			gone = append(gone, sess)
+		}
+	}
+	compiler := s.compiler
+	s.mu.Unlock()
+	for _, sess := range gone {
+		s.releaseSessionResources(compiler, sess)
+	}
+	return len(gone)
+}
+
+// releaseSessionResources frees what a PFCP session removed from
+// s.sessions still holds: its local F-TEIDs, its UP SEID and its
+// dataplane state. The caller holds compileMu and has already removed
+// sess from s.sessions, so nothing else can reach it.
+func (s *Server) releaseSessionResources(compiler DataplaneCompiler, sess *Session) {
+	for _, pdr := range sess.PDRs {
+		if !pdr.HasTrafficEndpoint {
+			s.teids.Free(pdr.LocalTEID)
+		}
+	}
+	for _, te := range sess.TrafficEndpoints {
+		s.teids.Free(te.LocalTEID)
+	}
+	s.seids.Free(sess.UPSEID)
+	if compiler != nil {
+		if err := compiler.RemoveSession(sess); err != nil {
+			s.log.Error("PFCP: dataplane compiler failed to remove session", "up_seid", sess.UPSEID, "error", err)
+		}
+	}
+}
+
+// RunHeartbeat probes every associated CP function with a Heartbeat
+// Request each interval until ctx is cancelled (audit H-1). TS 29.244
+// Rel-15 §6.2.2.2: "The CP function or the UP function may send an
+// Heartbeat Request on a path to the peer node to find out if it is
+// alive." The Response's Recovery Time Stamp is checked as for a received
+// Heartbeat Request (observeRecoveryTS). A CP function that has not
+// answered for unreachableAfter loses its sessions and its association —
+// TS 23.007 Rel-15 §17.1A.3: "When a PGW-U detects that a peer PFCP
+// entity in the PGW-C is not reachable for a preconfigured time, the
+// PGW-U shall delete all session contexts affected by the unreachability
+// of the peer PFCP entity in the PGW-C that it may have stored" (and
+// §20.2.9.2: "If the path to the PGW-C is down, the PGW-U should handle
+// this as PGW-C Failure without Restart"). SetConn must have been called.
+func (s *Server) RunHeartbeat(ctx context.Context, interval, unreachableAfter time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.HeartbeatPeers(ctx, unreachableAfter)
+		}
+	}
+}
+
+// HeartbeatPeers runs one round of RunHeartbeat: one Heartbeat Request to
+// each associated CP function, in parallel (each Send may take T1 × N1).
+func (s *Server) HeartbeatPeers(ctx context.Context, unreachableAfter time.Duration) {
+	s.mu.Lock()
+	conn := s.conn
+	peers := make(map[string]*net.UDPAddr, len(s.associated))
+	for key, a := range s.associated {
+		peers[key] = a.addr
+	}
+	s.mu.Unlock()
+	if conn == nil {
+		return
+	}
+	var wg sync.WaitGroup
+	for key, addr := range peers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer panicguard.Recover(s.log, "PFCP heartbeat", "peer", key)
+			s.heartbeatPeer(ctx, conn, key, addr, unreachableAfter)
+		}()
+	}
+	wg.Wait()
+}
+
+func (s *Server) heartbeatPeer(ctx context.Context, conn *transport.Conn, key string, addr *net.UDPAddr, unreachableAfter time.Duration) {
+	raw, err := message.MarshalHeartbeatRequest(conn.AllocSeq(), s.recoveryTS)
+	if err != nil {
+		s.log.Error("PFCP: failed to marshal Heartbeat Request", "error", err)
+		return
+	}
+	// The outage started, at the latest, when the unanswered request was
+	// sent — not when the transport gave up on it T1 × N1 later.
+	sent := time.Now()
+	respRaw, sendErr := conn.Send(ctx, addr, raw)
+	var resp *message.HeartbeatResponse
+	if sendErr == nil {
+		resp, sendErr = message.ParseHeartbeatResponse(respRaw)
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	now := time.Now()
+	s.mu.Lock()
+	a, ok := s.associated[key]
+	if !ok {
+		s.mu.Unlock()
+		return
+	}
+	if sendErr == nil {
+		a.unreachableSince = time.Time{}
+		s.mu.Unlock()
+		if ts, err := resp.RecoveryTimeStamp.RecoveryTimeStampValue(); err == nil {
+			s.observeRecoveryTS(key, ts)
+		}
+		return
+	}
+	if a.unreachableSince.IsZero() {
+		a.unreachableSince = sent
+	}
+	down := now.Sub(a.unreachableSince)
+	s.mu.Unlock()
+	if down < unreachableAfter {
+		s.log.Warn("PFCP: Heartbeat to CP function unanswered", "peer", key, "unreachable_for", down.Round(time.Second), "error", sendErr)
+		return
+	}
+	n := s.dropAssociation(key)
+	s.log.Error("PFCP: CP function unreachable — its sessions and association deleted", "peer", key, "unreachable_for", down.Round(time.Second), "sessions", n)
 }
 
 func (s *Server) isAssociated(addr *net.UDPAddr) bool {
@@ -640,6 +1215,33 @@ func (s *Server) isAssociated(addr *net.UDPAddr) bool {
 	defer s.mu.Unlock()
 	_, ok := s.associated[addr.String()]
 	return ok
+}
+
+// ownedBy reports whether sess was established by the CP function at addr
+// — the same UDP address key the association map uses. Another associated
+// CP function must not be able to modify or delete it (audit H-9). Must be
+// called with s.mu held.
+func (sess *Session) ownedBy(addr *net.UDPAddr) bool {
+	return sess.CPPFCPReportAddr != nil && sess.CPPFCPReportAddr.String() == addr.String()
+}
+
+// rejectUnassociated answers a Session Modification/Deletion Request from
+// a peer with no PFCP Association — TS 29.244 Rel-15 §5.8.3: "When an PFCP
+// Association is not yet established with a CP function, the UP function:
+// - shall reject any incoming PFCP Session related messages from that CP
+// function, with a cause indicating that no PFCP association exists with
+// the peer entity." (Cause 72, Table 8.2.1-1: "No established PFCP
+// Association".) Header SEID 0: no CP SEID is known for this peer.
+// Returns true if the request was rejected.
+func (s *Server) rejectUnassociated(conn *transport.Conn, addr *net.UDPAddr, seq uint32, marshal func(seq uint32, seid uint64, cause uint8, extra ...*ie.IE) ([]byte, error)) bool {
+	if s.isAssociated(addr) {
+		return false
+	}
+	s.log.Warn("PFCP: session-related request from a peer with no PFCP Association — rejected", "from", addr)
+	if resp, err := marshal(seq, 0, ie.CauseNoEstablishedAssociation); err == nil {
+		_ = conn.Reply(addr, resp)
+	}
+	return true
 }
 
 func (s *Server) handleSessionEstablishment(conn *transport.Conn, addr *net.UDPAddr, raw []byte) {
@@ -665,19 +1267,42 @@ func (s *Server) handleSessionEstablishment(conn *transport.Conn, addr *net.UDPA
 	sess := &Session{
 		CPSEID: cpFSEID.SEID, CPAddr: cpFSEID.IPv4, CPPFCPReportAddr: addr,
 		PDRs: make(map[uint16]*PDR), FARs: make(map[uint32]*FAR), QERs: make(map[uint32]*QER), URRs: make(map[uint32]*URR),
+		TrafficEndpoints: make(map[uint8]*TrafficEndpoint),
 	}
 
 	var createdPDRs []*ie.IE
 	var allocatedTEIDs []uint32
-	fail := func(cause uint8) {
+	fail := func(cause uint8, extra ...*ie.IE) {
 		for _, t := range allocatedTEIDs {
 			s.teids.Free(t)
 		}
-		s.replyEstablishmentReject(conn, addr, req, cause)
+		s.replyEstablishmentReject(conn, addr, req, cause, extra...)
+	}
+
+	// Audit C-4: Traffic Endpoints before the PDRs that refer to them.
+	for _, cte := range req.CreateTrafficEndpoints {
+		te, createdIE, err := s.buildTrafficEndpoint(cte)
+		if err != nil {
+			s.log.Warn("PFCP: Session Establishment rejected — bad Create Traffic Endpoint", "from", addr, "error", err)
+			fail(ie.CauseMandatoryIEIncorrect)
+			return
+		}
+		if te.LocalTEID != 0 {
+			allocatedTEIDs = append(allocatedTEIDs, te.LocalTEID)
+		}
+		if _, dup := sess.TrafficEndpoints[te.ID]; dup {
+			s.log.Warn("PFCP: Session Establishment rejected — duplicate Traffic Endpoint ID", "from", addr, "te_id", te.ID)
+			fail(ie.CauseMandatoryIEIncorrect)
+			return
+		}
+		sess.TrafficEndpoints[te.ID] = te
+		if createdIE != nil {
+			createdPDRs = append(createdPDRs, createdIE)
+		}
 	}
 
 	for _, cpdr := range req.CreatePDRs {
-		pdr, teidAllocated, createdIE, err := s.buildPDRFromCreatePDR(cpdr)
+		pdr, teidAllocated, createdIE, err := s.buildPDRFromCreatePDR(cpdr, sess.TrafficEndpoints)
 		if err != nil {
 			s.log.Warn("PFCP: Session Establishment rejected — bad Create PDR", "from", addr, "error", err)
 			fail(ie.CauseMandatoryIEIncorrect)
@@ -729,10 +1354,18 @@ func (s *Server) handleSessionEstablishment(conn *transport.Conn, addr *net.UDPA
 			// Instance is O and well-formed here).
 			s.log.Warn("PFCP: Session Establishment rejected — unsupported Network Instance",
 				"from", addr, "far_id", far.ID, "network_instance", far.NetworkInstance)
-			fail(ie.CauseRuleCreationFailure)
+			// Table 7.5.3.1-1: Failed Rule ID C, "shall be included if the
+			// Cause IE indicates a rejection due to a rule creation or
+			// modification failure".
+			fail(ie.CauseRuleCreationFailure, ie.NewFailedRuleID(ie.RuleIDTypeFAR, far.ID))
 			return
 		}
 		sess.FARs[far.ID] = far
+	}
+	if err := validateQuotaActionFARs(sess); err != nil {
+		s.log.Warn("PFCP: Session Establishment rejected", "from", addr, "error", err)
+		fail(ie.CauseMandatoryIEIncorrect)
+		return
 	}
 
 	upSEID, err := s.seids.Alloc()
@@ -743,15 +1376,28 @@ func (s *Server) handleSessionEstablishment(conn *transport.Conn, addr *net.UDPA
 	}
 	sess.UPSEID = upSEID
 
+	// Audit H-4: install into the dataplane before the session becomes
+	// visible, and reject the establishment if that fails — never report
+	// "Request accepted" for a session with no forwarding behind it.
+	// sess is not yet in s.sessions, so it can be read without s.mu.
+	s.compileMu.Lock()
+	if compiler := s.dataplane(); compiler != nil {
+		if err := compiler.InstallSession(copySession(sess)); err != nil {
+			if rerr := compiler.RemoveSession(sess); rerr != nil {
+				s.log.Error("PFCP: dataplane cleanup after a failed install also failed", "up_seid", upSEID, "error", rerr)
+			}
+			s.compileMu.Unlock()
+			s.seids.Free(upSEID)
+			cause, extra := dataplaneRejection(err)
+			s.log.Error("PFCP: Session Establishment rejected — dataplane could not install the rules", "from", addr, "up_seid", upSEID, "cause", cause, "error", err)
+			fail(cause, extra...)
+			return
+		}
+	}
 	s.mu.Lock()
 	s.sessions[upSEID] = sess
 	s.mu.Unlock()
-
-	if s.compiler != nil {
-		if err := s.compiler.InstallSession(copySession(sess)); err != nil {
-			s.log.Error("PFCP: dataplane compiler failed to install session — session exists at the PFCP level but has no fast path", "up_seid", upSEID, "error", err)
-		}
-	}
+	s.compileMu.Unlock()
 	resp, err := message.MarshalSessionEstablishmentResponse(
 		req.SequenceNumber, cpFSEID.SEID, ie.CauseRequestAccepted,
 		ie.NewNodeIDIPv4(s.nodeIP), ie.NewFSEID(upSEID, s.nodeIP), createdPDRs,
@@ -768,8 +1414,8 @@ func (s *Server) handleSessionEstablishment(conn *transport.Conn, addr *net.UDPA
 		"pdrs", len(sess.PDRs), "fars", len(sess.FARs))
 }
 
-func (s *Server) replyEstablishmentReject(conn *transport.Conn, addr *net.UDPAddr, req *message.SessionEstablishmentRequest, cause uint8) {
-	resp, err := message.MarshalSessionEstablishmentResponse(req.SequenceNumber, 0, cause, ie.NewNodeIDIPv4(s.nodeIP), nil, nil)
+func (s *Server) replyEstablishmentReject(conn *transport.Conn, addr *net.UDPAddr, req *message.SessionEstablishmentRequest, cause uint8, extra ...*ie.IE) {
+	resp, err := message.MarshalSessionEstablishmentResponse(req.SequenceNumber, 0, cause, ie.NewNodeIDIPv4(s.nodeIP), nil, nil, extra...)
 	if err != nil {
 		s.log.Error("PFCP: failed to marshal Session Establishment reject", "error", err)
 		return
@@ -783,7 +1429,7 @@ func (s *Server) replyEstablishmentReject(conn *transport.Conn, addr *net.UDPAdd
 // Rel-15 Table 7.5.2.2-1/7.5.2.2-2. Returns the stored PDR, whether a TEID
 // was allocated (so the caller can roll it back on later failure), and the
 // Created PDR response IE (nil if the PDI didn't request CHOOSE).
-func (s *Server) buildPDRFromCreatePDR(cpdr *ie.IE) (*PDR, bool, *ie.IE, error) {
+func (s *Server) buildPDRFromCreatePDR(cpdr *ie.IE, tes map[uint8]*TrafficEndpoint) (*PDR, bool, *ie.IE, error) {
 	children, err := cpdr.Children()
 	if err != nil {
 		return nil, false, nil, fmt.Errorf("Create PDR: %w", err)
@@ -826,12 +1472,12 @@ func (s *Server) buildPDRFromCreatePDR(cpdr *ie.IE) (*PDR, bool, *ie.IE, error) 
 	if ie.Find(children, ie.TypeOuterHeaderRemoval) != nil {
 		pdr.OuterHeaderRemoval = true
 	}
-	if qerIDIE := ie.Find(children, ie.TypeQERID); qerIDIE != nil {
+	for _, qerIDIE := range ie.FindAll(children, ie.TypeQERID) {
 		qerID, err := qerIDIE.QERIDValue()
 		if err != nil {
 			return nil, false, nil, err
 		}
-		pdr.QERID = qerID
+		pdr.QERIDs = append(pdr.QERIDs, qerID)
 	}
 	if urrIDIE := ie.Find(children, ie.TypeURRID); urrIDIE != nil {
 		urrID, err := urrIDIE.URRIDValue()
@@ -843,6 +1489,24 @@ func (s *Server) buildPDRFromCreatePDR(cpdr *ie.IE) (*PDR, bool, *ie.IE, error) 
 
 	var teidAllocated bool
 	var createdIE *ie.IE
+	if teIE := ie.Find(pdiChildren, ie.TypeTrafficEndpointID); teIE != nil {
+		// Table 7.5.2.2-2: Local F-TEID and UE IP address "shall not be
+		// present if Traffic Endpoint ID is present"; the PDR uses the
+		// Traffic Endpoint's (§5.2.1A.2, audit C-4).
+		if ie.Find(pdiChildren, ie.TypeFTEID) != nil || ie.Find(pdiChildren, ie.TypeUEIPAddress) != nil {
+			return nil, false, nil, fmt.Errorf("PDI with a Traffic Endpoint ID must not carry Local F-TEID or UE IP address (Table 7.5.2.2-2)")
+		}
+		id, err := teIE.TrafficEndpointIDValue()
+		if err != nil {
+			return nil, false, nil, fmt.Errorf("PDI Traffic Endpoint ID: %w", err)
+		}
+		te, ok := tes[id]
+		if !ok {
+			return nil, false, nil, fmt.Errorf("PDI references unknown Traffic Endpoint ID %d", id)
+		}
+		pdr.HasTrafficEndpoint, pdr.TrafficEndpointID = true, id
+		pdr.LocalTEID, pdr.UEIP, pdr.UEIPv6 = te.LocalTEID, te.UEIP, te.UEIPv6
+	}
 	if fteidIE := ie.Find(pdiChildren, ie.TypeFTEID); fteidIE != nil {
 		_, isChoose, err := fteidIE.FTEIDPFCPValue()
 		if err != nil {
@@ -873,6 +1537,14 @@ func (s *Server) buildPDRFromCreatePDR(cpdr *ie.IE) (*PDR, bool, *ie.IE, error) 
 		}
 		pdr.HasSDFFilter = true
 		pdr.SDFFilter = filter
+	}
+	if qfiIE := ie.Find(pdiChildren, ie.TypeQFI); qfiIE != nil {
+		qfi, err := qfiIE.QFIValue()
+		if err != nil {
+			return nil, teidAllocated, nil, fmt.Errorf("PDI QFI: %w", err)
+		}
+		pdr.HasQFI = true
+		pdr.QFI = qfi
 	}
 
 	return pdr, teidAllocated, createdIE, nil
@@ -944,6 +1616,13 @@ func buildFARFromCreateFAR(cfar *ie.IE) (*FAR, error) {
 			far.HasHeaderEnrichment = true
 			far.HeaderEnrichment = he
 		}
+		if riIE := ie.Find(fpChildren, ie.TypeRedirectInformation); riIE != nil {
+			ri, err := riIE.RedirectInformationValue()
+			if err != nil {
+				return nil, fmt.Errorf("Redirect Information: %w", err)
+			}
+			far.HasRedirect, far.Redirect = true, ri
+		}
 	}
 	return far, nil
 }
@@ -989,6 +1668,14 @@ func buildQERFromCreateQER(cqer *ie.IE) (*QER, error) {
 		}
 		qer.HasGBR = true
 		qer.GBR = gbr
+	}
+	if qfiIE := ie.Find(children, ie.TypeQFI); qfiIE != nil {
+		qfi, err := qfiIE.QFIValue()
+		if err != nil {
+			return nil, fmt.Errorf("QFI: %w", err)
+		}
+		qer.HasQFI = true
+		qer.QFI = qfi
 	}
 	return qer, nil
 }
@@ -1041,90 +1728,215 @@ func applyUpdateQER(sess *Session, uqer *ie.IE) error {
 		qer.HasGBR = true
 		qer.GBR = gbr
 	}
+	if qfiIE := ie.Find(children, ie.TypeQFI); qfiIE != nil {
+		qfi, err := qfiIE.QFIValue()
+		if err != nil {
+			return fmt.Errorf("QFI: %w", err)
+		}
+		qer.HasQFI = true
+		qer.QFI = qfi
+	}
 	return nil
 }
 
-// urrCumulativeBytes sums the BPF byte counters (uplink+downlink) of every
-// PDR associated with urr, per TS 29.244's Volume Measurement being an
-// aggregate over the URR's whole traffic, not per-PDR. Must be called
-// while holding s.mu (same discipline as PollURRs, which this duplicates
-// rather than factors fully into, since PollURRs iterates every session's
-// every URR while this is called for one specific URR already resolved by
-// the caller). Returns 0, false if s.stats/s.statsRuleCounterID are not
-// installed (SetStatsReader never called — e.g. a UPF built without
-// dataplane wiring, or a unit test that doesn't need it).
-func (s *Server) urrCumulativeBytes(sess *Session, urr *URR) (uint64, bool) {
+// urrCounts returns urr's cumulative uplink and downlink byte counters:
+// the sum of the BPF counters of every PDR associated with urr, split by
+// the PDR's Source Interface (Access = uplink, Core = downlink). Volume
+// Measurement is an aggregate over the URR's whole traffic, not per-PDR.
+// ok is false if no StatsReader is installed (no dataplane). Must be
+// called with s.mu held, or on a session no longer in s.sessions.
+func (s *Server) urrCounts(sess *Session, urr *URR) (ul, dl uint64, ok bool) {
 	if s.stats == nil || s.statsRuleCounterID == nil {
-		return 0, false
+		return 0, 0, false
 	}
-	var total uint64
+	ul, dl = urr.RetiredUL, urr.RetiredDL
 	for _, pdr := range sess.PDRs {
 		if pdr.URRID != urr.ID {
 			continue
 		}
-		counterID := s.statsRuleCounterID(sess.UPSEID, pdr.ID)
-		if _, byteCount, ok := s.stats.ReadStats(counterID); ok {
-			total += byteCount
+		_, n, found := s.stats.ReadStats(s.statsRuleCounterID(sess.UPSEID, pdr.ID))
+		if !found {
+			continue
+		}
+		if pdr.SourceInterface == ie.InterfaceCore {
+			dl += n
+		} else {
+			ul += n
 		}
 	}
-	return total, true
+	return ul, dl, true
+}
+
+// retirePDRCounter folds a PDR's current counter value into its URR's
+// RetiredUL/DL before the PDR is removed from sess (see URR.RetiredUL).
+// sess is the modification's working copy, so a rejected request leaves
+// the stored URR unchanged. The counter is read before the dataplane
+// recompile deletes it; traffic counted between this read and that
+// deletion (the duration of one modification) is not measured.
+func (s *Server) retirePDRCounter(sess *Session, pdr *PDR) {
+	if pdr.URRID == 0 || s.stats == nil || s.statsRuleCounterID == nil {
+		return
+	}
+	urr, ok := sess.URRs[pdr.URRID]
+	if !ok {
+		return
+	}
+	_, n, found := s.stats.ReadStats(s.statsRuleCounterID(sess.UPSEID, pdr.ID))
+	if !found {
+		return
+	}
+	if pdr.SourceInterface == ie.InterfaceCore {
+		urr.RetiredDL += n
+	} else {
+		urr.RetiredUL += n
+	}
 }
 
 // applyUpdateURR applies one Update URR grouped IE (TS 29.244 Rel-15 Table
-// 7.5.4.4, type=13 — see internal/pfcp/ie/urr.go's NewUpdateURR doc
-// comment) to sess's stored URR state. M: URR ID. C: Volume Quota ("shall
-// be present if... needs to be modified") — this project only ever sends
-// Volume Quota alone (Gy CCA-U's Granted-Service-Unit re-provisioning an
-// existing URR's quota after a Session Report), so Volume Threshold is
-// accepted-but-optional here rather than required, matching rule C1's
-// "C-IEs must not be rejected if absent" for a condition this project's
-// own caller never triggers.
+// 7.5.4.4) to sess's stored URR state. M: URR ID. Volume Threshold and
+// Volume Quota are each optional — "The IEs which do not need to be
+// modified shall not be included" — and each takes effect against usage
+// since the last usage report (§5.2.2.3.1 NOTE 1, see URR's doc comment):
+//   - a new Volume Threshold simply replaces the old one (it is always
+//     measured from the report baseline);
+//   - a new Volume Quota is measured from the report baseline too
+//     (QuotaBaseline = ReportBaselineUL+DL), and QuotaExhausted is
+//     re-evaluated against it — so the CP function's new grant re-opens
+//     the dataplane unless traffic forwarded since the last report
+//     already consumed it. "At receiving a new quota with value set to
+//     zero, the UP function shall ... stop forwarding packets": a zero
+//     quota is therefore exhausted immediately.
 //
-// currentBytes/haveBytes come from urrCumulativeBytes, computed by the
-// caller while already holding s.mu — a new quota resets BaselineBytes to
-// the current cumulative counter value (so PollURRs's next check measures
-// usage against the *new* quota period, not usage accumulated since the
-// URR was first created) and clears Reported (so the next crossing of the
-// new quota is reported again, not suppressed by the previous period's
-// flag).
-func applyUpdateURR(sess *Session, uurr *ie.IE, currentBytes uint64, haveBytes bool) error {
+// currentTotal/haveCounts come from urrCounts, computed by the caller
+// under s.mu.
+func applyUpdateURR(sess *Session, uurr *ie.IE, currentTotal uint64, haveCounts bool) (zeroQuota bool, err error) {
 	children, err := uurr.Children()
 	if err != nil {
-		return fmt.Errorf("Update URR: %w", err)
+		return false, fmt.Errorf("Update URR: %w", err)
 	}
 	urrIDIE := ie.Find(children, ie.TypeURRID)
 	if urrIDIE == nil {
-		return fmt.Errorf("Update URR missing mandatory URR ID (Table 7.5.4.4)")
+		return false, fmt.Errorf("Update URR missing mandatory URR ID (Table 7.5.4.4)")
 	}
 	urrID, err := urrIDIE.URRIDValue()
 	if err != nil {
-		return err
+		return false, err
 	}
 	urr, ok := sess.URRs[urrID]
 	if !ok {
-		return fmt.Errorf("Update URR references unknown URR ID %d", urrID)
-	}
-	if vqIE := ie.Find(children, ie.TypeVolumeQuota); vqIE != nil {
-		quota, err := vqIE.VolumeQuotaValue()
-		if err != nil {
-			return fmt.Errorf("Volume Quota: %w", err)
-		}
-		urr.HasQuota = true
-		urr.Quota = quota
-		if haveBytes {
-			urr.BaselineBytes = currentBytes
-		}
-		urr.Reported = false
+		return false, fmt.Errorf("Update URR references unknown URR ID %d", urrID)
 	}
 	if vtIE := ie.Find(children, ie.TypeVolumeThreshold); vtIE != nil {
 		threshold, err := vtIE.VolumeThresholdValue()
 		if err != nil {
-			return fmt.Errorf("Volume Threshold: %w", err)
+			return false, fmt.Errorf("Volume Threshold: %w", err)
 		}
 		urr.HasThreshold = true
 		urr.Threshold = threshold
 	}
+	if farIE := ie.Find(children, ie.TypeFARID); farIE != nil {
+		// Table 7.5.4.4: "FAR ID for Quota Action | C | This IE shall be
+		// present if the FAR ID for Quota Action IE needs to be modified"
+		// (audit C-4). The FAR must exist once the whole request is
+		// applied — see validateQuotaActionFARs.
+		id, err := farIE.FARIDValue()
+		if err != nil {
+			return false, fmt.Errorf("FAR ID for Quota Action: %w", err)
+		}
+		urr.QuotaActionFARID = id
+	}
+	if vqIE := ie.Find(children, ie.TypeVolumeQuota); vqIE != nil {
+		quota, err := vqIE.VolumeQuotaValue()
+		if err != nil {
+			return false, fmt.Errorf("Volume Quota: %w", err)
+		}
+		urr.HasQuota = true
+		urr.Quota = quota
+		urr.QuotaBaseline = urr.ReportBaselineUL + urr.ReportBaselineDL
+		used := uint64(0)
+		if haveCounts && currentTotal > urr.QuotaBaseline {
+			used = currentTotal - urr.QuotaBaseline
+		}
+		urr.QuotaExhausted = quota.HasTotal && used >= quota.Total
+		zeroQuota = quota.HasTotal && quota.Total == 0
+	}
+	return zeroQuota, nil
+}
+
+// validateQuotaActionFARs checks that every URR's FAR ID for Quota Action
+// names a FAR of the session (audit C-4): Table 7.5.2.4-1 — "the
+// identifier of the substitute FAR the UP function shall apply".
+func validateQuotaActionFARs(sess *Session) error {
+	for _, urr := range sess.URRs {
+		if urr.QuotaActionFARID == 0 {
+			continue
+		}
+		if _, ok := sess.FARs[urr.QuotaActionFARID]; !ok {
+			return fmt.Errorf("URR %d: FAR ID for Quota Action %d is not a FAR of the session", urr.ID, urr.QuotaActionFARID)
+		}
+	}
 	return nil
+}
+
+// buildTrafficEndpoint decodes one Create Traffic Endpoint (TS 29.244
+// Rel-15 Table 7.5.2.7-1; audit C-4) and allocates its F-TEID. M: Traffic
+// Endpoint ID. O: Local F-TEID ("The CP function shall set the CHOOSE
+// (CH) bit to 1 if the UP function supports the allocation of F-TEID"),
+// UE IP address. A Local F-TEID without CHOOSE is rejected: this UPF
+// allocates F-TEIDs (FTUP), and §5.5.3 forbids mixing allocation options.
+// created is the Created Traffic Endpoint IE to return when a TEID was
+// allocated (Table 7.5.3.5-1).
+func (s *Server) buildTrafficEndpoint(cte *ie.IE) (te *TrafficEndpoint, created *ie.IE, err error) {
+	children, err := cte.Children()
+	if err != nil {
+		return nil, nil, fmt.Errorf("Create Traffic Endpoint: %w", err)
+	}
+	idIE := ie.Find(children, ie.TypeTrafficEndpointID)
+	if idIE == nil {
+		return nil, nil, fmt.Errorf("Create Traffic Endpoint missing mandatory Traffic Endpoint ID (Table 7.5.2.7-1)")
+	}
+	id, err := idIE.TrafficEndpointIDValue()
+	if err != nil {
+		return nil, nil, err
+	}
+	te = &TrafficEndpoint{ID: id}
+	if ueIE := ie.Find(children, ie.TypeUEIPAddress); ueIE != nil {
+		addr, err := ueIE.UEIPAddressValue()
+		if err != nil {
+			return nil, nil, fmt.Errorf("Create Traffic Endpoint UE IP Address: %w", err)
+		}
+		te.UEIP, te.UEIPv6 = addr.IPv4, addr.IPv6
+	}
+	if fteidIE := ie.Find(children, ie.TypeFTEID); fteidIE != nil {
+		_, isChoose, err := fteidIE.FTEIDPFCPValue()
+		if err != nil {
+			return nil, nil, fmt.Errorf("Create Traffic Endpoint F-TEID: %w", err)
+		}
+		if !isChoose {
+			return nil, nil, fmt.Errorf("Create Traffic Endpoint: Local F-TEID without CHOOSE; this UP function allocates F-TEIDs (§5.5.3)")
+		}
+		t, err := s.teids.Alloc()
+		if err != nil {
+			return nil, nil, fmt.Errorf("Traffic Endpoint TEID allocation: %w", err)
+		}
+		te.LocalTEID = t
+		created = ie.NewCreatedTrafficEndpoint(ie.NewTrafficEndpointID(id), ie.NewFTEIDv4(t, s.nodeIP))
+	}
+	return te, created, nil
+}
+
+// buildRemoveTrafficEndpointID decodes a Remove Traffic Endpoint (Table
+// 7.5.4.14-1: "Traffic Endpoint ID | M").
+func buildRemoveTrafficEndpointID(rte *ie.IE) (uint8, error) {
+	children, err := rte.Children()
+	if err != nil {
+		return 0, fmt.Errorf("Remove Traffic Endpoint: %w", err)
+	}
+	idIE := ie.Find(children, ie.TypeTrafficEndpointID)
+	if idIE == nil {
+		return 0, fmt.Errorf("Remove Traffic Endpoint missing mandatory Traffic Endpoint ID (Table 7.5.4.14-1)")
+	}
+	return idIE.TrafficEndpointIDValue()
 }
 
 // buildRemovePDR/FAR/QER decode a Remove PDR/FAR/QER grouped IE per TS
@@ -1173,6 +1985,9 @@ func (s *Server) handleSessionModification(conn *transport.Conn, addr *net.UDPAd
 		s.log.Warn("PFCP: failed to parse Session Modification Request", "from", addr, "error", err)
 		return
 	}
+	if s.rejectUnassociated(conn, addr, req.SequenceNumber, message.MarshalSessionModificationResponse) {
+		return
+	}
 	// Stage B Phase 8's Create FAR handling needs buildFARFromCreateFAR +
 	// supportsNetworkInstance, and supportsNetworkInstance takes s.mu
 	// itself (sync.Mutex is not reentrant) — so Create FAR construction
@@ -1191,7 +2006,7 @@ func (s *Server) handleSessionModification(conn *transport.Conn, addr *net.UDPAd
 		}
 		if !s.supportsNetworkInstance(far.NetworkInstance) {
 			s.log.Warn("PFCP: Session Modification rejected — unsupported Network Instance", "from", addr, "far_id", far.ID, "network_instance", far.NetworkInstance)
-			resp, _ := message.MarshalSessionModificationResponse(req.SequenceNumber, 0, ie.CauseRuleCreationFailure)
+			resp, _ := message.MarshalSessionModificationResponse(req.SequenceNumber, 0, ie.CauseRuleCreationFailure, ie.NewFailedRuleID(ie.RuleIDTypeFAR, far.ID))
 			_ = conn.Reply(addr, resp)
 			return
 		}
@@ -1207,8 +2022,27 @@ func (s *Server) handleSessionModification(conn *transport.Conn, addr *net.UDPAd
 	// do not call anything that itself takes s.mu inside this section
 	// (see preBuiltFARs above — this deadlocked once already during this
 	// phase's own smoke testing before the fix).
+	// Audit H-3/H-4: the whole request is applied to a copy of the
+	// session, and the copy replaces the stored session only if every
+	// step succeeds and the dataplane accepts it — a rejected request
+	// leaves both the PFCP state and the dataplane exactly as they were.
+	// compileMu (the session-mutation lock) is held throughout, so no
+	// other mutation can touch this session between copy and commit.
+	s.compileMu.Lock()
+	defer s.compileMu.Unlock()
+
 	s.mu.Lock()
-	sess, ok := s.sessions[hdr.SEID]
+	old, ok := s.sessions[hdr.SEID]
+	// A session established by a different CP function is answered exactly
+	// like an unknown one (audit H-9): for this peer the F-SEID is unknown
+	// — §6.3.3.3 "send the PFCP Session Modification Response message with
+	// a rejection cause value set to "Session context not found" if the
+	// F-SEID included in the PFCP Session Modification Request message is
+	// unknown".
+	if ok && !old.ownedBy(addr) {
+		s.log.Warn("PFCP: Session Modification for a session owned by another CP function — rejected", "from", addr, "up_seid", hdr.SEID)
+		ok = false
+	}
 	if !ok {
 		s.mu.Unlock()
 		// Per TS 29.244 Rel-15 §7.2.2.4.2: unknown SEID -> "Session context
@@ -1217,14 +2051,23 @@ func (s *Server) handleSessionModification(conn *transport.Conn, addr *net.UDPAd
 		_ = conn.Reply(addr, resp)
 		return
 	}
+	sess := copySession(old)
+	compiler := s.compiler
+	s.mu.Unlock()
+	// old is not mutated below, and every other mutator holds compileMu,
+	// so sess (the working copy) and old can be read without s.mu.
 
 	var applyErr error
 	var createdPDRs []*ie.IE
-	var allocatedTEIDs []uint32
-	rollback := func() {
-		for _, t := range allocatedTEIDs {
-			s.teids.Free(t)
-		}
+	// allocatedTEIDs are freed if the request fails; releasedTEIDs (from
+	// Remove PDR) only once it has succeeded — until then the old PDRs
+	// still own them.
+	var allocatedTEIDs, releasedTEIDs []uint32
+	// zeroQuotaURRs get a usage report once the request is committed
+	// (§5.2.2.3.1, audit C-4).
+	var zeroQuotaURRs []uint32
+	if sess.TrafficEndpoints == nil {
+		sess.TrafficEndpoints = make(map[uint8]*TrafficEndpoint)
 	}
 
 	for _, ufar := range req.UpdateFARs {
@@ -1241,11 +2084,8 @@ func (s *Server) handleSessionModification(conn *transport.Conn, addr *net.UDPAd
 			}
 		}
 	}
-	// Stage C Phase 10b: Update URR (Gy CCA-U quota renewal). Each Update
-	// URR's baseline reset needs this URR's *current* cumulative byte
-	// count computed fresh (not once for the whole request), since a
-	// request could in principle carry more than one Update URR for
-	// different URRs with different PDRs/counters.
+	// Update URR (Gy quota renewal): each URR's current counters are read
+	// fresh, since a request could carry several Update URRs.
 	if applyErr == nil {
 		for _, uurr := range req.UpdateURRs {
 			children, cerr := uurr.Children()
@@ -1253,18 +2093,50 @@ func (s *Server) handleSessionModification(conn *transport.Conn, addr *net.UDPAd
 				applyErr = fmt.Errorf("Update URR: %w", cerr)
 				break
 			}
-			var currentBytes uint64
-			var haveBytes bool
+			var currentTotal uint64
+			var haveCounts bool
 			if urrIDIE := ie.Find(children, ie.TypeURRID); urrIDIE != nil {
 				if urrID, idErr := urrIDIE.URRIDValue(); idErr == nil {
 					if urr, ok := sess.URRs[urrID]; ok {
-						currentBytes, haveBytes = s.urrCumulativeBytes(sess, urr)
+						var ul, dl uint64
+						s.mu.Lock() // urrCounts reads the stats reader under s.mu
+						ul, dl, haveCounts = s.urrCounts(sess, urr)
+						s.mu.Unlock()
+						currentTotal = ul + dl
 					}
 				}
 			}
-			if err := applyUpdateURR(sess, uurr, currentBytes, haveBytes); err != nil {
+			zero, err := applyUpdateURR(sess, uurr, currentTotal, haveCounts)
+			if err != nil {
 				applyErr = err
 				break
+			}
+			if zero {
+				if urrID, idErr := ie.Find(children, ie.TypeURRID).URRIDValue(); idErr == nil {
+					zeroQuotaURRs = append(zeroQuotaURRs, urrID)
+				}
+			}
+		}
+	}
+
+	// Audit C-4: Create Traffic Endpoint before the PDRs that refer to it.
+	if applyErr == nil {
+		for _, cte := range req.CreateTrafficEndpoints {
+			te, createdIE, err := s.buildTrafficEndpoint(cte)
+			if err != nil {
+				applyErr = err
+				break
+			}
+			if te.LocalTEID != 0 {
+				allocatedTEIDs = append(allocatedTEIDs, te.LocalTEID)
+			}
+			if _, dup := sess.TrafficEndpoints[te.ID]; dup {
+				applyErr = fmt.Errorf("Create Traffic Endpoint: Traffic Endpoint ID %d already exists", te.ID)
+				break
+			}
+			sess.TrafficEndpoints[te.ID] = te
+			if createdIE != nil {
+				createdPDRs = append(createdPDRs, createdIE)
 			}
 		}
 	}
@@ -1274,7 +2146,7 @@ func (s *Server) handleSessionModification(conn *transport.Conn, addr *net.UDPAd
 	// FAR (already built/validated above) before nothing further for QER.
 	if applyErr == nil {
 		for _, cpdr := range req.CreatePDRs {
-			pdr, teidAllocated, createdIE, err := s.buildPDRFromCreatePDR(cpdr)
+			pdr, teidAllocated, createdIE, err := s.buildPDRFromCreatePDR(cpdr, sess.TrafficEndpoints)
 			if err != nil {
 				applyErr = fmt.Errorf("Create PDR: %w", err)
 				break
@@ -1304,11 +2176,9 @@ func (s *Server) handleSessionModification(conn *transport.Conn, addr *net.UDPAd
 		}
 	}
 
-	// Remove PDR/FAR/QER (dedicated bearer removal). Freeing a removed
-	// uplink PDR's UPF-allocated TEID mirrors handleSessionDeletion's own
-	// per-PDR cleanup (see that function) — a Remove PDR is the same
-	// resource-release event, just scoped to one bearer instead of the
-	// whole session.
+	// Remove PDR/FAR/QER (dedicated bearer removal). A removed uplink
+	// PDR's UPF-allocated TEID is released after commit, mirroring
+	// handleSessionDeletion's per-PDR cleanup.
 	if applyErr == nil {
 		for _, rpdr := range req.RemovePDRs {
 			pdrID, err := buildRemovePDRID(rpdr)
@@ -1317,9 +2187,10 @@ func (s *Server) handleSessionModification(conn *transport.Conn, addr *net.UDPAd
 				break
 			}
 			if pdr, ok := sess.PDRs[pdrID]; ok {
-				if pdr.LocalTEID != 0 {
-					s.teids.Free(pdr.LocalTEID)
+				if pdr.LocalTEID != 0 && !pdr.HasTrafficEndpoint {
+					releasedTEIDs = append(releasedTEIDs, pdr.LocalTEID)
 				}
+				s.retirePDRCounter(sess, pdr)
 				delete(sess.PDRs, pdrID)
 			}
 		}
@@ -1332,6 +2203,13 @@ func (s *Server) handleSessionModification(conn *transport.Conn, addr *net.UDPAd
 				break
 			}
 			delete(sess.FARs, farID)
+			// A removed FAR can no longer be a quota action: the URR falls
+			// back to stopping forwarding (§5.2.2.2.1, audit C-4).
+			for _, urr := range sess.URRs {
+				if urr.QuotaActionFARID == farID {
+					urr.QuotaActionFARID = 0
+				}
+			}
 		}
 	}
 	if applyErr == nil {
@@ -1344,32 +2222,73 @@ func (s *Server) handleSessionModification(conn *transport.Conn, addr *net.UDPAd
 			delete(sess.QERs, qerID)
 		}
 	}
-
-	cpSEID := sess.CPSEID
-	upSEID := sess.UPSEID
-	var sessSnapshot *Session
+	// Remove Traffic Endpoint (audit C-4): Table 7.5.4.1-1 "All the PDRs
+	// that refer to the removed Traffic Endpoint shall be deleted", and
+	// §5.5.3 frees its F-TEID.
 	if applyErr == nil {
-		// Snapshot while still holding s.mu, same discipline as
-		// copySession's own doc comment requires — do not read sess's
-		// fields after unlocking.
-		sessSnapshot = copySession(sess)
-	} else {
-		rollback()
+		for _, rte := range req.RemoveTrafficEndpoints {
+			teID, err := buildRemoveTrafficEndpointID(rte)
+			if err != nil {
+				applyErr = err
+				break
+			}
+			te, ok := sess.TrafficEndpoints[teID]
+			if !ok {
+				continue
+			}
+			for id, pdr := range sess.PDRs {
+				if pdr.HasTrafficEndpoint && pdr.TrafficEndpointID == teID {
+					s.retirePDRCounter(sess, pdr)
+					delete(sess.PDRs, id)
+				}
+			}
+			if te.LocalTEID != 0 {
+				releasedTEIDs = append(releasedTEIDs, te.LocalTEID)
+			}
+			delete(sess.TrafficEndpoints, teID)
+		}
 	}
-	s.mu.Unlock()
+	if applyErr == nil {
+		applyErr = validateQuotaActionFARs(sess)
+	}
 
+	cpSEID, upSEID := old.CPSEID, old.UPSEID
+	freeAllocated := func() {
+		for _, t := range allocatedTEIDs {
+			s.teids.Free(t)
+		}
+	}
 	if applyErr != nil {
+		freeAllocated()
 		s.log.Warn("PFCP: Session Modification rejected", "from", addr, "cp_seid", cpSEID, "error", applyErr)
 		resp, _ := message.MarshalSessionModificationResponse(req.SequenceNumber, cpSEID, ie.CauseMandatoryIEIncorrect)
 		_ = conn.Reply(addr, resp)
 		return
 	}
 
-	if s.compiler != nil {
-		if err := s.compiler.UpdateSession(sessSnapshot); err != nil {
-			s.log.Error("PFCP: dataplane compiler failed to update session", "up_seid", upSEID, "error", err)
+	// Program the dataplane before committing (audit H-4): if it cannot
+	// apply the new rules, restore the old ones and reject.
+	if compiler != nil {
+		if err := compiler.UpdateSession(copySession(sess)); err != nil {
+			if rerr := compiler.UpdateSession(copySession(old)); rerr != nil {
+				s.log.Error("PFCP: dataplane could not be restored after a failed Session Modification", "up_seid", upSEID, "error", rerr)
+			}
+			freeAllocated()
+			cause, extra := dataplaneRejection(err)
+			s.log.Error("PFCP: Session Modification rejected — dataplane could not apply the rules", "from", addr, "up_seid", upSEID, "cause", cause, "error", err)
+			resp, _ := message.MarshalSessionModificationResponse(req.SequenceNumber, cpSEID, cause, extra...)
+			_ = conn.Reply(addr, resp)
+			return
 		}
 	}
+
+	s.mu.Lock()
+	s.sessions[upSEID] = sess
+	s.mu.Unlock()
+	for _, t := range releasedTEIDs {
+		s.teids.Free(t)
+	}
+
 	resp, err := message.MarshalSessionModificationResponseWithCreatedPDRs(req.SequenceNumber, cpSEID, ie.CauseRequestAccepted, createdPDRs)
 	if err != nil {
 		s.log.Error("PFCP: failed to marshal Session Modification Response", "error", err)
@@ -1378,6 +2297,9 @@ func (s *Server) handleSessionModification(conn *transport.Conn, addr *net.UDPAd
 	if err := conn.Reply(addr, resp); err != nil {
 		s.log.Warn("PFCP: failed to send Session Modification Response", "to", addr, "error", err)
 		return
+	}
+	if len(zeroQuotaURRs) > 0 {
+		s.reportZeroQuota(upSEID, zeroQuotaURRs)
 	}
 	s.log.Info("PFCP: session modified", "from", addr, "up_seid", upSEID,
 		"update_fars", len(req.UpdateFARs), "update_qers", len(req.UpdateQERs),
@@ -1434,8 +2356,51 @@ func applyUpdateFAR(sess *Session, ufar *ie.IE) error {
 			far.OHCTEID = ohc.TEID
 			far.OHCIPv4 = ohc.IPv4
 		}
+		// Table 7.5.4.3-2: "Transport Level Marking | C | This IE shall
+		// only be provided if it is changed" (found with audit M-15: it
+		// was ignored, so a FAR created without Forwarding Parameters
+		// could never get its marking).
+		if tlmIE := ie.Find(ufpChildren, ie.TypeTransportLevelMarking); tlmIE != nil {
+			dscp, err := tlmIE.TransportLevelMarkingValue()
+			if err != nil {
+				return fmt.Errorf("Transport Level Marking: %w", err)
+			}
+			far.HasTransportLevelMarking, far.DSCP = true, dscp
+		}
+		// Table 7.5.4.3-2: Redirect Information "shall be present if the
+		// instructions regarding the redirection of traffic by the UP
+		// function need to be modified" (audit C-4).
+		if riIE := ie.Find(ufpChildren, ie.TypeRedirectInformation); riIE != nil {
+			ri, err := riIE.RedirectInformationValue()
+			if err != nil {
+				return fmt.Errorf("Redirect Information: %w", err)
+			}
+			far.HasRedirect, far.Redirect = true, ri
+		}
 	}
 	return nil
+}
+
+// finalUsageReports builds the type-79 Usage Reports for a session being
+// deleted, read before the dataplane drops its counters. TS 29.244 Rel-15
+// §5.2.2.3.1: "At the PFCP session termination, the UP function shall
+// indicate to the CP function, in the PFCP Session Deletion Response, the
+// resources that have been consumed for each URR that was provisioned in
+// the PFCP session since the last usage report (respective to each URR)."
+// Table 7.5.7.1-1: Usage Report C, present "if a URR had been provisioned
+// ... and traffic usage measurements for that URR are available" — none
+// are available without a StatsReader. Must be called with s.mu held.
+func (s *Server) finalUsageReports(sess *Session) []*ie.IE {
+	var reports []*ie.IE
+	now := time.Now()
+	for _, urr := range sess.URRs {
+		ul, dl, ok := s.urrCounts(sess, urr)
+		if !ok || ul < urr.ReportBaselineUL || dl < urr.ReportBaselineDL {
+			continue
+		}
+		reports = append(reports, s.takeUsageReport(urr, ul, dl, ie.UsageReportTrigger{Termination: true}, now, ie.NewUsageReportDeletion))
+	}
+	return reports
 }
 
 func (s *Server) handleSessionDeletion(conn *transport.Conn, addr *net.UDPAddr, hdr message.Header, raw []byte) {
@@ -1444,11 +2409,26 @@ func (s *Server) handleSessionDeletion(conn *transport.Conn, addr *net.UDPAddr, 
 		s.log.Warn("PFCP: failed to parse Session Deletion Request", "from", addr, "error", err)
 		return
 	}
+	if s.rejectUnassociated(conn, addr, req.SequenceNumber, message.MarshalSessionDeletionResponse) {
+		return
+	}
+	s.compileMu.Lock()
+	defer s.compileMu.Unlock()
 	s.mu.Lock()
 	sess, ok := s.sessions[hdr.SEID]
+	// Same ownership rule as Session Modification (audit H-9) — §6.3.4.3:
+	// "Session context not found" if the F-SEID "is unknown". Checked
+	// before anything is removed.
+	if ok && !sess.ownedBy(addr) {
+		s.log.Warn("PFCP: Session Deletion for a session owned by another CP function — rejected", "from", addr, "up_seid", hdr.SEID)
+		ok = false
+	}
+	var usageReports []*ie.IE
 	if ok {
 		delete(s.sessions, hdr.SEID)
+		usageReports = s.finalUsageReports(sess)
 	}
+	compiler := s.compiler
 	s.mu.Unlock()
 	if !ok {
 		resp, _ := message.MarshalSessionDeletionResponse(req.SequenceNumber, 0, ie.CauseSessionContextNotFound)
@@ -1456,20 +2436,11 @@ func (s *Server) handleSessionDeletion(conn *transport.Conn, addr *net.UDPAddr, 
 		return
 	}
 
-	for _, pdr := range sess.PDRs {
-		s.teids.Free(pdr.LocalTEID)
-	}
-	s.seids.Free(sess.UPSEID)
-
-	if s.compiler != nil {
-		// sess was already removed from s.sessions under s.mu above, so it
-		// is unreachable from any concurrent Handle() call — safe to read
-		// without copying, unlike Session()'s documented live-map case.
-		if err := s.compiler.RemoveSession(sess); err != nil {
-			s.log.Error("PFCP: dataplane compiler failed to remove session", "up_seid", sess.UPSEID, "error", err)
-		}
-	}
-	resp, err := message.MarshalSessionDeletionResponse(req.SequenceNumber, sess.CPSEID, ie.CauseRequestAccepted)
+	// sess was already removed from s.sessions under s.mu above, so it is
+	// unreachable from any concurrent Handle() call — safe to read without
+	// copying, unlike Session()'s documented live-map case.
+	s.releaseSessionResources(compiler, sess)
+	resp, err := message.MarshalSessionDeletionResponse(req.SequenceNumber, sess.CPSEID, ie.CauseRequestAccepted, usageReports...)
 	if err != nil {
 		s.log.Error("PFCP: failed to marshal Session Deletion Response", "error", err)
 		return

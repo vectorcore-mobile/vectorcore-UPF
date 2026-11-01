@@ -70,3 +70,11 @@ func (a *Allocator) Free(s uint64) {
 	defer a.mu.Unlock()
 	delete(a.used, s)
 }
+
+// Len returns how many SEIDs are allocated (audit M-8: lets tests and OAM
+// see a leak).
+func (a *Allocator) Len() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return len(a.used)
+}

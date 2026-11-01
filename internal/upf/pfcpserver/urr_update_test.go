@@ -1,245 +1,216 @@
 package pfcpserver
 
 import (
-	"context"
-	"net"
 	"net/netip"
 	"testing"
-	"time"
 
 	"vectorcore-upf/internal/pfcp/ie"
 	"vectorcore-upf/internal/pfcp/message"
-	"vectorcore-upf/internal/pfcp/transport"
 )
 
-// simpleRuleCounterID mirrors internal/dataplane/bpf.RuleCounterID's
-// contract loosely enough for a test double: unique per (upSEID, pdrID).
-func simpleRuleCounterID(upSEID uint64, pdrID uint16) uint32 {
-	return uint32(upSEID)<<16 | uint32(pdrID)
+// TestApplyUpdateURR_QuotaMeasuredFromLastReport: TS 29.244 §5.2.2.3.1
+// NOTE 1 — "The UP function determines when to send its next usage report
+// ... by deducting from the newly provisioned threshold or quota the
+// traffic it has forwarded since its last usage report." Last report at
+// 1000 bytes, 50 forwarded since: a 100-byte grant re-opens forwarding, a
+// 40-byte grant is already used up, and a zero grant stops forwarding
+// ("At receiving a new quota with value set to zero, the UP function
+// shall ... stop forwarding packets").
+func TestApplyUpdateURR_QuotaMeasuredFromLastReport(t *testing.T) {
+	for _, c := range []struct {
+		quota         uint64
+		wantExhausted bool
+	}{{100, false}, {40, true}, {0, true}} {
+		sess := &Session{URRs: map[uint32]*URR{
+			1: {ID: 1, HasQuota: true, Quota: ie.Volume{HasTotal: true, Total: 10}, QuotaExhausted: true,
+				ReportBaselineUL: 400, ReportBaselineDL: 600},
+		}}
+		upd := ie.NewUpdateURR(ie.NewURRID(1), ie.NewVolumeQuota(ie.Volume{HasTotal: true, Total: c.quota}))
+		if _, err := applyUpdateURR(sess, upd, 1050, true); err != nil {
+			t.Fatalf("quota %d: applyUpdateURR: %v", c.quota, err)
+		}
+		u := sess.URRs[1]
+		if u.Quota.Total != c.quota || u.QuotaBaseline != 1000 || u.QuotaExhausted != c.wantExhausted {
+			t.Fatalf("quota %d: got Quota=%d QuotaBaseline=%d exhausted=%v, want %d/1000/%v",
+				c.quota, u.Quota.Total, u.QuotaBaseline, u.QuotaExhausted, c.quota, c.wantExhausted)
+		}
+	}
 }
 
-// TestApplyUpdateURR_ResetsBaselineAndReported (Stage C Phase 10b) is the
-// core unit-level proof for the Gy CCA-U quota-renewal path: a new Volume
-// Quota must reset BaselineBytes to the caller-supplied current
-// cumulative count and clear Reported, so the *next* PollURRs measures
-// usage against the new quota period rather than immediately re-reporting
-// against stale state.
-func TestApplyUpdateURR_ResetsBaselineAndReported(t *testing.T) {
-	sess := &Session{URRs: map[uint32]*URR{
-		1: {ID: 1, HasQuota: true, Quota: ie.Volume{HasTotal: true, Total: 100}, BaselineBytes: 10, Reported: true},
-	}}
-	updateURR := ie.NewUpdateURR(ie.NewURRID(1), ie.NewVolumeQuota(ie.Volume{HasTotal: true, Total: 500}))
-	if err := applyUpdateURR(sess, updateURR, 250, true); err != nil {
+// TestApplyUpdateURR_ThresholdOnly: an Update URR carrying only a Volume
+// Threshold changes the threshold and leaves the quota state alone.
+func TestApplyUpdateURR_ThresholdOnly(t *testing.T) {
+	sess := &Session{URRs: map[uint32]*URR{1: {ID: 1, HasQuota: true, Quota: ie.Volume{HasTotal: true, Total: 10}, QuotaExhausted: true, QuotaBaseline: 7}}}
+	upd := ie.NewUpdateURR(ie.NewURRID(1), ie.NewVolumeThreshold(ie.Volume{HasTotal: true, Total: 500}))
+	if _, err := applyUpdateURR(sess, upd, 0, false); err != nil {
 		t.Fatalf("applyUpdateURR: %v", err)
 	}
-	urr := sess.URRs[1]
-	if !urr.HasQuota || urr.Quota.Total != 500 {
-		t.Fatalf("Quota = %+v, want Total=500", urr.Quota)
-	}
-	if urr.BaselineBytes != 250 {
-		t.Fatalf("BaselineBytes = %d, want 250 (the currentBytes snapshot passed in)", urr.BaselineBytes)
-	}
-	if urr.Reported {
-		t.Fatalf("Reported = true after a quota renewal, want false (new period, not yet reported)")
+	u := sess.URRs[1]
+	if !u.HasThreshold || u.Threshold.Total != 500 || !u.QuotaExhausted || u.QuotaBaseline != 7 {
+		t.Fatalf("got %+v, want threshold 500 and quota state unchanged", u)
 	}
 }
 
-// TestApplyUpdateURR_UnknownURRID proves the M-IE-references-unknown-ID
-// rejection path (mirrors applyUpdateQER's own "references unknown QER
-// ID" test coverage).
 func TestApplyUpdateURR_UnknownURRID(t *testing.T) {
 	sess := &Session{URRs: map[uint32]*URR{}}
 	updateURR := ie.NewUpdateURR(ie.NewURRID(99), ie.NewVolumeQuota(ie.Volume{HasTotal: true, Total: 500}))
-	if err := applyUpdateURR(sess, updateURR, 0, false); err == nil {
+	if _, err := applyUpdateURR(sess, updateURR, 0, false); err == nil {
 		t.Fatalf("applyUpdateURR with unknown URR ID: want error, got nil")
 	}
 }
 
-// TestPollURRs_BaselineSubtraction (Stage C Phase 10b — closes a real bug
-// found during this phase's review) proves PollURRs measures usage
-// *since BaselineBytes*, not the BPF counter's raw lifetime total. Before
-// this fix, PollURRs compared the raw cumulative counter directly against
-// Quota.Total, so any URR whose BaselineBytes was ever set to something
-// other than the counter's starting value (i.e. every URR that has ever
-// gone through a quota renewal) would immediately re-trigger on the next
-// poll regardless of the new quota, because old usage was never
-// subtracted out.
-func TestPollURRs_BaselineSubtraction(t *testing.T) {
-	srv := New(netip.MustParseAddr("127.0.0.1"), 1000, discardLogger())
-
-	upfConn, err := transport.Listen("127.0.0.1:0", 1, 3, discardLogger())
-	if err != nil {
-		t.Fatalf("upfConn transport.Listen: %v", err)
-	}
-	upfConn.SetHandler(srv.Handle)
-	srv.SetConn(upfConn)
-
-	cp := &fakeCP{}
-	cpConn, err := transport.Listen("127.0.0.1:0", 1, 3, discardLogger())
-	if err != nil {
-		t.Fatalf("cpConn transport.Listen: %v", err)
-	}
-	cpConn.SetHandler(cp.Handle)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go func() { _ = upfConn.Serve(ctx) }()
-	go func() { _ = cpConn.Serve(ctx) }()
-	t.Cleanup(func() { _ = upfConn.Close(); _ = cpConn.Close() })
-	time.Sleep(20 * time.Millisecond)
-
-	srv.SetStatsReader(fakeStatsReader{bytesPerCounter: 5000}, simpleRuleCounterID)
-
-	sess := &Session{
-		UPSEID:           1,
-		CPSEID:           0xC0FFEE,
-		CPPFCPReportAddr: cpConn.LocalAddr().(*net.UDPAddr),
-		PDRs:             map[uint16]*PDR{1: {ID: 1, URRID: 1}},
-		FARs:             map[uint32]*FAR{},
-		QERs:             map[uint32]*QER{},
-		URRs: map[uint32]*URR{
-			// Simulate a URR that already went through one quota period:
-			// raw BPF counters are at 5000 (cumulative, never reset —
-			// matches real BPF map semantics), but BaselineBytes was set
-			// to 4500 at the last renewal, so usage-this-period should
-			// read as 500, well under the current 1000 quota.
-			1: {ID: 1, HasQuota: true, Quota: ie.Volume{HasTotal: true, Total: 1000}, BaselineBytes: 4500},
-		},
-	}
-	srv.mu.Lock()
-	srv.sessions[sess.UPSEID] = sess
-	srv.mu.Unlock()
-
-	pollCtx, pollCancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer pollCancel()
-	srv.PollURRs(pollCtx)
-
-	srv.mu.Lock()
-	reported := sess.URRs[1].Reported
-	srv.mu.Unlock()
-	if reported {
-		t.Fatalf("PollURRs reported with rawTotal=5000, BaselineBytes=4500 (usage=500 < quota=1000) — the baseline subtraction bug would report here")
-	}
-	if cp.count() != 0 {
-		t.Fatalf("fake CP received %d Session Report Requests, want 0 (usage below quota)", cp.count())
-	}
-
-	// Now push raw usage past baseline+quota (4500+1000=5500) and confirm
-	// it *does* report, with the reported total correctly reflecting
-	// usage-since-baseline (1600), not the raw counter (6100).
-	srv.SetStatsReader(fakeStatsReader{bytesPerCounter: 6100}, simpleRuleCounterID)
-	pollCtx2, pollCancel2 := context.WithTimeout(context.Background(), 2*time.Second)
-	defer pollCancel2()
-	srv.PollURRs(pollCtx2)
-
-	srv.mu.Lock()
-	reported = sess.URRs[1].Reported
-	srv.mu.Unlock()
-	if !reported {
-		t.Fatalf("PollURRs did not report with rawTotal=6100, BaselineBytes=4500 (usage=1600 >= quota=1000)")
-	}
-	if cp.count() != 1 {
-		t.Fatalf("fake CP received %d Session Report Requests, want 1", cp.count())
-	}
-	urChildren, err := cp.received[0].UsageReports[0].Children()
-	if err != nil {
-		t.Fatalf("Usage Report Children: %v", err)
-	}
-	vm := ie.Find(urChildren, ie.TypeVolumeMeasurement)
-	if vm == nil {
-		t.Fatalf("Usage Report missing Volume Measurement")
-	}
-	vol, err := vm.VolumeMeasurementValue()
-	if err != nil || vol.Total != 1600 {
-		t.Fatalf("VolumeMeasurementValue = %+v err=%v, want Total=1600 (usage since baseline, not the raw 6100 counter)", vol, err)
-	}
-}
-
-// TestSessionModification_UpdateURR_LiveRoundTrip (Stage C Phase 10b)
-// proves the wire-level half of the Gy quota-renewal loop: a real PFCP
-// Session Modification Request carrying an Update URR, sent over a live
-// UDP round trip to srv.Handle (not a direct function call), correctly
-// updates the stored URR's Quota, and — chained into a live PollURRs
-// call afterward — the renewed quota is what actually governs the next
-// threshold check. This is the PFCP half of the full Gy closed loop
-// (quota exhaustion -> Session Report -> [Gy CCR-U/CCA-U, exercised at
-// the unit level in internal/smf/gy's own tests, not here] -> PFCP
-// Update URR -> UPF's URR quota actually updated); see the compliance
-// doc's DEFERRED findings for why a single live process chaining all the
-// way through a real Gy CCR-U exchange was not fit into this pass.
-func TestSessionModification_UpdateURR_LiveRoundTrip(t *testing.T) {
-	h := newHarness(t)
-	h.associate(t)
-
+// establishWithURR establishes a session (uplink PDR 1 on URR 1, Volume
+// Threshold = Quota = quota) over the live harness and returns its UP-SEID.
+func establishWithURR(t *testing.T, h *testHarness, quota uint64) uint64 {
+	t.Helper()
 	pdr := ie.NewCreatePDR(ie.NewPDRID(1), ie.NewPrecedence(100),
 		ie.NewPDI(ie.NewSourceInterface(ie.InterfaceAccess), ie.NewFTEIDChoose()),
 		ie.NewOuterHeaderRemoval(ie.OHRDescGTPUUDPIPv4), ie.NewFARID(1), ie.NewURRID(1))
 	createURR := ie.NewCreateURR(ie.NewURRID(1), ie.NewMeasurementMethodVolume(), ie.NewReportingTriggersVolume(),
-		ie.NewVolumeThreshold(ie.Volume{HasTotal: true, Total: 1000}), ie.NewVolumeQuota(ie.Volume{HasTotal: true, Total: 1000}))
-
-	nodeID := ie.NewNodeIDIPv4(netip.MustParseAddr("127.0.0.1"))
-	cpFSEID := ie.NewFSEID(1, netip.MustParseAddr("127.0.0.1"))
-	raw, err := message.MarshalSessionEstablishmentRequest(h.client.AllocSeq(), nodeID, cpFSEID,
-		[]*ie.IE{pdr}, []*ie.IE{uplinkFAR()}, nil, []*ie.IE{createURR})
+		ie.NewVolumeThreshold(ie.Volume{HasTotal: true, Total: quota}), ie.NewVolumeQuota(ie.Volume{HasTotal: true, Total: quota}))
+	raw, err := message.MarshalSessionEstablishmentRequest(h.client.AllocSeq(), ie.NewNodeIDIPv4(netip.MustParseAddr("127.0.0.1")),
+		ie.NewFSEID(1, netip.MustParseAddr("127.0.0.1")), []*ie.IE{pdr}, []*ie.IE{uplinkFAR()}, nil, []*ie.IE{createURR})
 	if err != nil {
 		t.Fatalf("MarshalSessionEstablishmentRequest: %v", err)
 	}
-	respRaw := h.sendRaw(t, raw)
-	resp, err := message.ParseSessionEstablishmentResponse(respRaw)
+	resp, err := message.ParseSessionEstablishmentResponse(h.sendRaw(t, raw))
 	if err != nil {
 		t.Fatalf("ParseSessionEstablishmentResponse: %v", err)
 	}
-	upFSEID, _ := resp.UPFSEID.FSEIDValue()
+	f, _ := resp.UPFSEID.FSEIDValue()
+	return f.SEID
+}
 
-	sess, ok := h.srv.Session(upFSEID.SEID)
-	if !ok || sess.URRs[1].Quota.Total != 1000 {
-		t.Fatalf("precondition failed: URR 1 = %+v", sess.URRs[1])
-	}
+// TestSessionModification_UpdateURR_LiveReopensForwarding is the wire-level
+// half of the Gy renewal loop: an exhausted URR plus a live Update URR
+// carrying a new grant re-opens forwarding and re-arms the threshold, and
+// the dataplane compiler is told.
+func TestSessionModification_UpdateURR_LiveReopensForwarding(t *testing.T) {
+	h := newHarness(t)
+	h.associate(t)
+	comp := &recordingCompiler{}
+	h.srv.SetCompiler(comp)
+	upSEID := establishWithURR(t, h, 1000)
 
-	// Simulate this URR already having reported once (as PollURRs would
-	// have left it after a real quota-exhaustion Session Report) and
-	// having accumulated raw counter usage of 500 beyond its old
-	// baseline — a Gy CCA-U granting a fresh 2000-byte quota should reset
-	// both.
+	stats := newFakeStats()
+	h.srv.SetStatsReader(stats, testCounterID)
+	stats.set(testCounterID(upSEID, 1), 1200)
 	h.srv.mu.Lock()
-	live := h.srv.sessions[upFSEID.SEID]
-	live.URRs[1].Reported = true
-	live.URRs[1].BaselineBytes = 100
+	u := h.srv.sessions[upSEID].URRs[1]
+	u.QuotaExhausted, u.ReportBaselineUL = true, 1150 // reported at 1150, 50 since
 	h.srv.mu.Unlock()
-	h.srv.SetStatsReader(fakeStatsReader{bytesPerCounter: 600}, simpleRuleCounterID) // rawTotal=600, i.e. 500 since the old baseline
 
-	updateURR := ie.NewUpdateURR(ie.NewURRID(1), ie.NewVolumeQuota(ie.Volume{HasTotal: true, Total: 2000}))
-	modRaw, err := message.MarshalSessionModificationRequestFull(h.client.AllocSeq(), upFSEID.SEID,
-		message.SessionModificationRequestParams{UpdateURRs: []*ie.IE{updateURR}})
+	upd := ie.NewUpdateURR(ie.NewURRID(1),
+		ie.NewVolumeThreshold(ie.Volume{HasTotal: true, Total: 2000}),
+		ie.NewVolumeQuota(ie.Volume{HasTotal: true, Total: 2000}))
+	modRaw, err := message.MarshalSessionModificationRequestFull(h.client.AllocSeq(), upSEID,
+		message.SessionModificationRequestParams{UpdateURRs: []*ie.IE{upd}})
 	if err != nil {
 		t.Fatalf("MarshalSessionModificationRequestFull: %v", err)
 	}
-	modRespRaw := h.sendRaw(t, modRaw)
-	modResp, err := message.ParseSessionModificationResponse(modRespRaw)
+	modResp, err := message.ParseSessionModificationResponse(h.sendRaw(t, modRaw))
 	if err != nil {
 		t.Fatalf("ParseSessionModificationResponse: %v", err)
 	}
-	cause, _ := modResp.Cause.CauseValue()
-	if cause != ie.CauseRequestAccepted {
-		t.Fatalf("Update URR Session Modification cause = %d, want accepted", cause)
+	if cause, _ := modResp.Cause.CauseValue(); cause != ie.CauseRequestAccepted {
+		t.Fatalf("Update URR cause = %d, want accepted", cause)
+	}
+	h.srv.mu.Lock()
+	got := *h.srv.sessions[upSEID].URRs[1]
+	h.srv.mu.Unlock()
+	if got.QuotaExhausted || got.Quota.Total != 2000 || got.Threshold.Total != 2000 || got.QuotaBaseline != 1150 {
+		t.Fatalf("after grant: %+v, want re-opened, quota/threshold 2000, QuotaBaseline 1150 (last report point)", got)
+	}
+	if snap := comp.last(); snap == nil || snap.URRs[1].QuotaExhausted {
+		t.Fatal("dataplane compiler was not given the re-opened URR")
+	}
+}
+
+// TestSessionDeletion_FinalUsageReport is the UPF half of audit C-3: TS
+// 29.244 §5.2.2.3.1 "At the PFCP session termination, the UP function
+// shall indicate to the CP function, in the PFCP Session Deletion
+// Response, the resources that have been consumed for each URR ... since
+// the last usage report". Last report at 300 bytes, 450 now: the
+// type-79 report carries TERMR, the next UR-SEQN and 150 bytes.
+func TestSessionDeletion_FinalUsageReport(t *testing.T) {
+	h := newHarness(t)
+	h.associate(t)
+	upSEID := establishWithURR(t, h, 1000)
+	stats := newFakeStats()
+	h.srv.SetStatsReader(stats, testCounterID)
+	stats.set(testCounterID(upSEID, 1), 450)
+	h.srv.mu.Lock()
+	u := h.srv.sessions[upSEID].URRs[1]
+	u.ReportBaselineUL, u.NextURSEQN = 300, 4
+	h.srv.mu.Unlock()
+
+	raw, err := message.MarshalSessionDeletionRequest(h.client.AllocSeq(), upSEID)
+	if err != nil {
+		t.Fatalf("MarshalSessionDeletionRequest: %v", err)
+	}
+	resp, err := message.ParseSessionDeletionResponse(h.sendRaw(t, raw))
+	if err != nil {
+		t.Fatalf("ParseSessionDeletionResponse: %v", err)
+	}
+	if len(resp.UsageReports) != 1 {
+		t.Fatalf("Usage Reports = %d, want 1 (Table 7.5.7.1-1: present when a URR was provisioned)", len(resp.UsageReports))
+	}
+	r := decodeReport(t, resp.UsageReports[0])
+	if !r.trigger.Termination || r.seqn != 4 {
+		t.Fatalf("trigger=%+v seqn=%d, want TERMR / 4", r.trigger, r.seqn)
+	}
+	if want := (ie.Volume{HasTotal: true, Total: 150, HasUL: true, UL: 150, HasDL: true, DL: 0}); r.vol != want {
+		t.Fatalf("volume = %+v, want %+v (usage since the last report)", r.vol, want)
+	}
+}
+
+// TestRemovePDR_KeepsUnreportedUsage (audit M-2): removing a PDR that
+// references a URR — the old access leg's uplink PDR after a handover, or
+// a dedicated bearer's — must not lose the traffic it carried since the
+// last usage report. Last report at 300 uplink bytes, 450 now; PDR 1 is
+// removed; the deletion's final report still carries the 150.
+func TestRemovePDR_KeepsUnreportedUsage(t *testing.T) {
+	h := newHarness(t)
+	h.associate(t)
+	upSEID := establishWithURR(t, h, 1000)
+	stats := newFakeStats()
+	h.srv.SetStatsReader(stats, testCounterID)
+	stats.set(testCounterID(upSEID, 1), 450)
+	h.srv.mu.Lock()
+	u := h.srv.sessions[upSEID].URRs[1]
+	u.ReportBaselineUL, u.NextURSEQN = 300, 4
+	h.srv.mu.Unlock()
+
+	modRaw, err := message.MarshalSessionModificationRequestFull(h.client.AllocSeq(), upSEID, message.SessionModificationRequestParams{
+		RemovePDRs: []*ie.IE{ie.NewRemovePDR(ie.NewPDRID(1))},
+	})
+	if err != nil {
+		t.Fatalf("MarshalSessionModificationRequestFull: %v", err)
+	}
+	modResp, err := message.ParseSessionModificationResponse(h.sendRaw(t, modRaw))
+	if err != nil {
+		t.Fatalf("ParseSessionModificationResponse: %v", err)
+	}
+	if c, _ := modResp.Cause.CauseValue(); c != ie.CauseRequestAccepted {
+		t.Fatalf("Remove PDR cause = %d", c)
+	}
+	h.srv.mu.Lock()
+	retired := h.srv.sessions[upSEID].URRs[1].RetiredUL
+	h.srv.mu.Unlock()
+	if retired != 450 {
+		t.Fatalf("RetiredUL = %d, want 450 (the removed PDR's counter)", retired)
 	}
 
-	h.srv.mu.Lock()
-	urr := live.URRs[1]
-	quota, reported, baseline := urr.Quota.Total, urr.Reported, urr.BaselineBytes
-	h.srv.mu.Unlock()
-	if quota != 2000 {
-		t.Fatalf("Quota.Total after live Update URR = %d, want 2000 (the OCS's granted quota)", quota)
+	delRaw, _ := message.MarshalSessionDeletionRequest(h.client.AllocSeq(), upSEID)
+	resp, err := message.ParseSessionDeletionResponse(h.sendRaw(t, delRaw))
+	if err != nil {
+		t.Fatalf("ParseSessionDeletionResponse: %v", err)
 	}
-	if reported {
-		t.Fatalf("Reported = true after Update URR, want false (new quota period)")
+	if len(resp.UsageReports) != 1 {
+		t.Fatalf("Usage Reports = %d, want 1", len(resp.UsageReports))
 	}
-	// BaselineBytes must have been reset to the *current* raw cumulative
-	// count (600 — this test's fakeStatsReader value) at the moment the
-	// Update URR was applied, not left at the old value (100) and not
-	// left at 0 — either would make the very next PollURRs mismeasure
-	// usage against the new quota.
-	if baseline != 600 {
-		t.Fatalf("BaselineBytes after live Update URR = %d, want 600 (rawTotal at the moment of renewal)", baseline)
+	r := decodeReport(t, resp.UsageReports[0])
+	if r.vol.UL != 150 || r.vol.Total != 150 {
+		t.Fatalf("volume = %+v, want UL 150 / total 150 (the removed PDR's unreported traffic)", r.vol)
 	}
 }

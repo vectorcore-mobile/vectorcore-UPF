@@ -2,9 +2,12 @@ package gx
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
+	"net/netip"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -17,6 +20,7 @@ import (
 	"github.com/fiorix/go-diameter/v4/diam/sm"
 
 	"vectorcore-upf/internal/diameter/peer"
+	"vectorcore-upf/internal/gtpv2/tft"
 	"vectorcore-upf/internal/smf/policy"
 )
 
@@ -37,6 +41,7 @@ type fakePCRF struct {
 	lastCCRType int32
 	conn        diam.Conn // set once the client's CCR-I connection reaches us
 	raaResult   chan<- uint32
+	ccrs        []*diam.Message // every CCR received, in order
 }
 
 func newFakePCRF(t *testing.T, ccaBuilder func(req *diam.Message) *diam.Message) *fakePCRF {
@@ -66,6 +71,7 @@ func newFakePCRFImpl(t *testing.T, ccaBuilder func(req *diam.Message) *diam.Mess
 	mux.HandleIdx(diam.CommandIndex{AppID: gxApplicationID, Code: gxCCCommandCode, Request: true}, diam.HandlerFunc(func(c diam.Conn, m *diam.Message) {
 		f.mu.Lock()
 		f.ccrCount++
+		f.ccrs = append(f.ccrs, m)
 		f.conn = c
 		if crt, err := m.FindAVP(avp.CCRequestType, 0); err == nil {
 			if v, ok := crt.Data.(datatype.Enumerated); ok {
@@ -119,8 +125,18 @@ func (f *fakePCRF) sendRAR(gxSessionID string) error {
 	m.NewAVP(avpChargingRuleInstallCode(), avp.Mbit|avp.Vbit, vendor3GPP, &diam.GroupedAVP{AVP: []*diam.AVP{
 		diam.NewAVP(avpChargingRuleDefinitionCode(), avp.Mbit|avp.Vbit, vendor3GPP, ruleDef),
 	}})
+	m.NewAVP(avpQoSInformation, avp.Mbit|avp.Vbit, vendor3GPP, apnAMBRQoS(3000000, 7000000))
 	_, err := m.WriteTo(conn)
 	return err
+}
+
+// apnAMBRQoS is a command-level QoS-Information carrying only an APN-AMBR
+// (TS 29.212 §4.5.5.7), in bits per second.
+func apnAMBRQoS(ulBps, dlBps uint32) *diam.GroupedAVP {
+	return &diam.GroupedAVP{AVP: []*diam.AVP{
+		diam.NewAVP(avpAPNAggregateMaxBitrateUL, avp.Vbit, vendor3GPP, datatype.Unsigned32(ulBps)),
+		diam.NewAVP(avpAPNAggregateMaxBitrateDL, avp.Vbit, vendor3GPP, datatype.Unsigned32(dlBps)),
+	}}
 }
 
 func (f *fakePCRF) ccrCountAndLastType() (int, int32) {
@@ -142,9 +158,13 @@ func successCCA(m *diam.Message) *diam.Message {
 
 // ccaWithRule builds a success CCA carrying one Charging-Rule-Install
 // with one Charging-Rule-Definition: QCI 1 (GBR), MBR/GBR both
-// 128000bps=128kbps (rounds evenly), a single UDP/12345 Flow-Description,
-// and an Allocation-Retention-Priority of PL=3, both preemption AVPs
-// ENABLED(0).
+// 128000bps=128kbps (rounds evenly), Precedence 7, two Flow-Information
+// entries (UDP to the UE's port 12345 from anywhere, bidirectional; UDP
+// from 198.51.100.7 port 5060 to UE ports 40000-40010, downlink) plus one
+// that cannot be one packet filter (a port list), an
+// Allocation-Retention-Priority of PL=3, both preemption AVPs ENABLED(0),
+// and a command-level APN-AMBR of 2 Mbps up / 5 Mbps down (audit
+// M-3/M-15).
 func ccaWithRule(m *diam.Message) *diam.Message {
 	a := successCCA(m)
 	ruleDef := &diam.GroupedAVP{AVP: []*diam.AVP{
@@ -153,6 +173,14 @@ func ccaWithRule(m *diam.Message) *diam.Message {
 			diam.NewAVP(avpFlowDescription, avp.Mbit|avp.Vbit, vendor3GPP, datatype.OctetString("permit out 17 from any to assigned 12345")),
 			diam.NewAVP(avpFlowDirection, avp.Vbit, vendor3GPP, datatype.Enumerated(3)),
 		}}),
+		diam.NewAVP(avpFlowInformation, avp.Vbit, vendor3GPP, &diam.GroupedAVP{AVP: []*diam.AVP{
+			diam.NewAVP(avpFlowDescription, avp.Mbit|avp.Vbit, vendor3GPP, datatype.OctetString("permit out 17 from 198.51.100.7 5060 to assigned 40000-40010")),
+			diam.NewAVP(avpFlowDirection, avp.Vbit, vendor3GPP, datatype.Enumerated(1)),
+		}}),
+		diam.NewAVP(avpFlowInformation, avp.Vbit, vendor3GPP, &diam.GroupedAVP{AVP: []*diam.AVP{
+			diam.NewAVP(avpFlowDescription, avp.Mbit|avp.Vbit, vendor3GPP, datatype.OctetString("permit out 17 from any 1,2 to assigned")),
+		}}),
+		diam.NewAVP(avpPrecedence, avp.Mbit|avp.Vbit, vendor3GPP, datatype.Unsigned32(7)),
 		diam.NewAVP(avpQoSInformation, avp.Mbit|avp.Vbit, vendor3GPP, &diam.GroupedAVP{AVP: []*diam.AVP{
 			diam.NewAVP(avpQoSClassIdentifier, avp.Mbit|avp.Vbit, vendor3GPP, datatype.Enumerated(1)),
 			diam.NewAVP(avpMaxRequestedBandwidthUL, avp.Mbit|avp.Vbit, vendor3GPP, datatype.Unsigned32(128000)),
@@ -169,6 +197,7 @@ func ccaWithRule(m *diam.Message) *diam.Message {
 	a.NewAVP(avpChargingRuleInstallCode(), avp.Mbit|avp.Vbit, vendor3GPP, &diam.GroupedAVP{AVP: []*diam.AVP{
 		diam.NewAVP(avpChargingRuleDefinitionCode(), avp.Mbit|avp.Vbit, vendor3GPP, ruleDef),
 	}})
+	a.NewAVP(avpQoSInformation, avp.Mbit|avp.Vbit, vendor3GPP, apnAMBRQoS(2000000, 5000000))
 	return a
 }
 
@@ -260,11 +289,25 @@ func TestSendCCRI_SuccessWithRule(t *testing.T) {
 	if r.PL != 3 || r.PCI != 0 || r.PVI != 0 {
 		t.Errorf("ARP = (PL=%d,PCI=%d,PVI=%d), want (3,0,0)", r.PL, r.PCI, r.PVI)
 	}
-	if !r.HasFilter || r.Protocol != 17 || !r.HasRemotePort || r.RemotePort != 12345 {
-		t.Errorf("filter = (proto=%d has=%v port=%d has=%v), want (17,true,12345,true)", r.Protocol, r.HasFilter, r.RemotePort, r.HasRemotePort)
+	// Audit M-15: every expressible Flow-Information, with the remote end
+	// from "from" and the UE's ports from "to" (an "out" rule).
+	wantFlows := []policy.Flow{
+		{Direction: tft.DirectionBidirection, HasProtocol: true, Protocol: 17, LocalPortLo: 12345, LocalPortHi: 12345},
+		{Direction: tft.DirectionDownlink, HasProtocol: true, Protocol: 17, Remote: netip.MustParsePrefix("198.51.100.7/32"),
+			RemotePortLo: 5060, RemotePortHi: 5060, LocalPortLo: 40000, LocalPortHi: 40010},
 	}
-	if !r.NeedsDedicatedBearer() {
-		t.Error("NeedsDedicatedBearer() = false, want true for GBR QCI 1")
+	if !reflect.DeepEqual(r.Flows, wantFlows) {
+		t.Errorf("Flows = %+v, want %+v", r.Flows, wantFlows)
+	}
+	if !r.HasPrecedence || r.Precedence != 7 {
+		t.Errorf("Precedence = %d (%v), want 7", r.Precedence, r.HasPrecedence)
+	}
+	if !r.Key().GBR() {
+		t.Error("Key().GBR() = false, want true for QCI 1")
+	}
+	// Audit M-3: the command-level APN-AMBR, bps -> kbps.
+	if res.APNAMBR == nil || res.APNAMBR.UL != 2000 || res.APNAMBR.DL != 5000 {
+		t.Errorf("APNAMBR = %+v, want UL 2000 DL 5000 kbps", res.APNAMBR)
 	}
 }
 
@@ -320,12 +363,13 @@ type recordingRAR struct {
 	gxSID   string
 	install []policy.DynamicRule
 	removed []string
+	ambr    *policy.AMBR
 }
 
-func (r *recordingRAR) HandleReAuth(gxSessionID string, install []policy.DynamicRule, removeNames []string) uint32 {
+func (r *recordingRAR) HandleReAuth(gxSessionID string, ra ReAuth) uint32 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.called, r.gxSID, r.install, r.removed = true, gxSessionID, install, removeNames
+	r.called, r.gxSID, r.install, r.removed, r.ambr = true, gxSessionID, ra.Install, ra.RemoveNames, ra.APNAMBR
 	return 2001
 }
 
@@ -377,5 +421,244 @@ func TestRAR_AppliesAndAnswers(t *testing.T) {
 	}
 	if nInstall != 1 {
 		t.Errorf("HandleReAuth install count = %d, want 1", nInstall)
+	}
+	rar.mu.Lock()
+	ambr := rar.ambr
+	rar.mu.Unlock()
+	if ambr == nil || ambr.UL != 3000 || ambr.DL != 7000 {
+		t.Errorf("HandleReAuth APN-AMBR = %+v, want UL 3000 DL 7000 kbps", ambr)
+	}
+}
+
+// ccrsSnapshot returns the CCRs received so far.
+func (f *fakePCRF) ccrsSnapshot() []*diam.Message {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]*diam.Message(nil), f.ccrs...)
+}
+
+// ccaArming builds a success CCA arming the given Event-Triggers (TS
+// 29.212 §5.3.7), echoing the request's CC-Request-Type/Number. For a
+// CCR-U it also carries a Charging-Rule-Remove for "old-rule".
+func ccaArming(triggers ...uint32) func(*diam.Message) *diam.Message {
+	return func(m *diam.Message) *diam.Message {
+		a := m.Answer(diameterSuccess)
+		sid, _ := m.FindAVP(avp.SessionID, 0)
+		a.NewAVP(avp.SessionID, avp.Mbit, 0, sid.Data)
+		a.NewAVP(avp.OriginHost, avp.Mbit, 0, datatype.DiameterIdentity("pcrf.test"))
+		a.NewAVP(avp.OriginRealm, avp.Mbit, 0, datatype.DiameterIdentity("test"))
+		crt, _ := m.FindAVP(avp.CCRequestType, 0)
+		crn, _ := m.FindAVP(avp.CCRequestNumber, 0)
+		a.NewAVP(avp.CCRequestType, avp.Mbit, 0, crt.Data)
+		a.NewAVP(avp.CCRequestNumber, avp.Mbit, 0, crn.Data)
+		for _, tr := range triggers {
+			a.NewAVP(avpEventTrigger, avp.Mbit|avp.Vbit, vendor3GPP, datatype.Enumerated(tr))
+		}
+		if v, _ := crt.Data.(datatype.Enumerated); v == ccRequestTypeUpdate {
+			a.NewAVP(avpChargingRuleRemoveCode(), avp.Mbit|avp.Vbit, vendor3GPP, &diam.GroupedAVP{AVP: []*diam.AVP{
+				diam.NewAVP(avpChargingRuleName, avp.Mbit|avp.Vbit, vendor3GPP, datatype.OctetString("old-rule")),
+			}})
+		}
+		return a
+	}
+}
+
+func enumAVP(t *testing.T, m *diam.Message, code uint32, vendor uint32) []uint32 {
+	t.Helper()
+	avps, _ := m.FindAVPs(code, vendor)
+	var out []uint32
+	for _, a := range avps {
+		switch v := a.Data.(type) {
+		case datatype.Enumerated:
+			out = append(out, uint32(v))
+		case datatype.Unsigned32:
+			out = append(out, uint32(v))
+		default:
+			t.Fatalf("AVP %d has data type %T", code, a.Data)
+		}
+	}
+	return out
+}
+
+// TestSendCCRI_IPCANTypePerAccess (audit M-2): CCR-I carries IP-CAN-Type
+// "Non-3GPP-EPS (6)" for a non-3GPP session and "3GPP-EPS (5)" by
+// default (TS 29.212 §5.3.27).
+func TestSendCCRI_IPCANTypePerAccess(t *testing.T) {
+	pcrf := newFakePCRF(t, successCCA)
+	defer pcrf.close()
+	c := dialTestClient(t, pcrf.ts.Addr, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := c.SendCCRI(ctx, CCRIParams{IMSI: "001010000000001", APN: "ims", IPCANType: IPCANTypeNon3GPPEPS}); err != nil {
+		t.Fatalf("SendCCRI: %v", err)
+	}
+	if _, err := c.SendCCRI(ctx, CCRIParams{IMSI: "001010000000002", APN: "ims"}); err != nil {
+		t.Fatalf("SendCCRI: %v", err)
+	}
+	ccrs := pcrf.ccrsSnapshot()
+	if got := enumAVP(t, ccrs[0], avpIPCANType, vendor3GPP); len(got) != 1 || got[0] != 6 {
+		t.Fatalf("non-3GPP IP-CAN-Type = %v, want [6]", got)
+	}
+	if got := enumAVP(t, ccrs[1], avpIPCANType, vendor3GPP); len(got) != 1 || got[0] != 5 {
+		t.Fatalf("default IP-CAN-Type = %v, want [5]", got)
+	}
+}
+
+// TestSendCCRUAccessChange_Armed (audit M-2): with RAT_CHANGE and
+// IP-CAN_CHANGE armed in the CCA-I, an access change sends CCR-U
+// (UPDATE_REQUEST, CC-Request-Number 1) carrying both Event-Triggers,
+// IP-CAN-Type, RAT-Type (V, not M — Table 5.3.1), AN-GW-Address and
+// AN-Trusted; the CCA-U's rule removals come back; the following CCR-T
+// uses CC-Request-Number 2 (RFC 4006 §8.2; audit L-8).
+func TestSendCCRUAccessChange_Armed(t *testing.T) {
+	pcrf := newFakePCRF(t, ccaArming(eventTriggerRATChange, eventTriggerIPCANChange))
+	defer pcrf.close()
+	c := dialTestClient(t, pcrf.ts.Addr, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	res, err := c.SendCCRI(ctx, CCRIParams{IMSI: "001010000000001", APN: "ims"})
+	if err != nil || res.ResultCode != diameterSuccess {
+		t.Fatalf("SendCCRI: %+v, %v", res, err)
+	}
+	upd, err := c.SendCCRUAccessChange(ctx, AccessChangeParams{
+		GxSessionID: res.GxSessionID, IPCANType: IPCANTypeNon3GPPEPS,
+		HasRATType: true, RATType: 0, // WLAN
+		ANGWAddress:  net.ParseIP("192.0.2.7"),
+		HasANTrusted: true, ANTrusted: ANUntrusted,
+	})
+	if err != nil || upd.ResultCode != diameterSuccess {
+		t.Fatalf("SendCCRUAccessChange: %+v, %v", upd, err)
+	}
+	if len(upd.RemoveNames) != 1 || upd.RemoveNames[0] != "old-rule" {
+		t.Fatalf("RemoveNames = %v, want [old-rule]", upd.RemoveNames)
+	}
+	ccrs := pcrf.ccrsSnapshot()
+	if len(ccrs) != 2 {
+		t.Fatalf("CCRs = %d, want 2", len(ccrs))
+	}
+	u := ccrs[1]
+	if got := enumAVP(t, u, avp.CCRequestType, 0); got[0] != ccRequestTypeUpdate {
+		t.Fatalf("CC-Request-Type = %v, want 2 (UPDATE_REQUEST)", got)
+	}
+	if got := enumAVP(t, u, avp.CCRequestNumber, 0); got[0] != 1 {
+		t.Fatalf("CC-Request-Number = %v, want 1", got)
+	}
+	if got := enumAVP(t, u, avpEventTrigger, vendor3GPP); len(got) != 2 {
+		t.Fatalf("Event-Trigger = %v, want IP-CAN_CHANGE and RAT_CHANGE", got)
+	}
+	if got := enumAVP(t, u, avpIPCANType, vendor3GPP); len(got) != 1 || got[0] != 6 {
+		t.Fatalf("IP-CAN-Type = %v, want [6]", got)
+	}
+	rat, err := u.FindAVP(avpRATType, vendor3GPP)
+	if err != nil || rat.Flags&avp.Mbit != 0 || rat.Flags&avp.Vbit == 0 {
+		t.Fatalf("RAT-Type = %+v, %v; want present with V set and M clear", rat, err)
+	}
+	if v, _ := rat.Data.(datatype.Enumerated); v != 0 {
+		t.Fatalf("RAT-Type = %v, want 0 (WLAN)", v)
+	}
+	if a, err := u.FindAVP(avpANGWAddress, vendor3GPP); err != nil || !net.IP(a.Data.(datatype.Address)).Equal(net.ParseIP("192.0.2.7")) {
+		t.Fatalf("AN-GW-Address = %+v, %v", a, err)
+	}
+	if got := enumAVP(t, u, avpANTrusted, vendor3GPP); len(got) != 1 || got[0] != 1 {
+		t.Fatalf("AN-Trusted = %v, want [1] (UNTRUSTED)", got)
+	}
+
+	c.SendCCRT(ctx, res.GxSessionID)
+	ccrs = pcrf.ccrsSnapshot()
+	if got := enumAVP(t, ccrs[2], avp.CCRequestNumber, 0); got[0] != 2 {
+		t.Fatalf("CCR-T CC-Request-Number = %v, want 2", got)
+	}
+}
+
+// TestSendCCRUAccessChange_NotArmed: RAT_CHANGE/IP-CAN_CHANGE need
+// provisioning (§5.3.7), so with neither armed nothing is sent; RAR
+// carrying NO_EVENT_TRIGGERS disarms previously armed triggers.
+func TestSendCCRUAccessChange_NotArmed(t *testing.T) {
+	pcrf := newFakePCRF(t, successCCA)
+	defer pcrf.close()
+	c := dialTestClient(t, pcrf.ts.Addr, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	res, err := c.SendCCRI(ctx, CCRIParams{IMSI: "001010000000001", APN: "ims"})
+	if err != nil {
+		t.Fatalf("SendCCRI: %v", err)
+	}
+	if _, err := c.SendCCRUAccessChange(ctx, AccessChangeParams{GxSessionID: res.GxSessionID, IPCANType: IPCANType3GPPEPS}); !errors.Is(err, ErrAccessChangeNotArmed) {
+		t.Fatalf("err = %v, want ErrAccessChangeNotArmed", err)
+	}
+	if n := len(pcrf.ccrsSnapshot()); n != 1 {
+		t.Fatalf("CCRs = %d, want 1 (no CCR-U)", n)
+	}
+	// Arm via a synthetic CCA, then disarm via a synthetic RAR.
+	cca := diam.NewMessage(gxCCCommandCode, 0, gxApplicationID, 0, 0, dict.Default)
+	cca.NewAVP(avpEventTrigger, avp.Mbit|avp.Vbit, vendor3GPP, datatype.Enumerated(eventTriggerRATChange))
+	c.mu.Lock()
+	applyEventTriggers(c.sessions[res.GxSessionID], cca)
+	armed := c.sessions[res.GxSessionID].triggers[eventTriggerRATChange]
+	c.mu.Unlock()
+	if !armed {
+		t.Fatal("RAT_CHANGE not armed by CCA")
+	}
+	rar := diam.NewMessage(gxRACommandCode, diam.RequestFlag, gxApplicationID, 0, 0, dict.Default)
+	rar.NewAVP(avpEventTrigger, avp.Mbit|avp.Vbit, vendor3GPP, datatype.Enumerated(eventTriggerNoEventTriggers))
+	c.mu.Lock()
+	applyEventTriggers(c.sessions[res.GxSessionID], rar)
+	n := len(c.sessions[res.GxSessionID].triggers)
+	c.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("triggers after NO_EVENT_TRIGGERS = %d, want 0", n)
+	}
+}
+
+// TestRATTypeFromGTP: TS 29.212 Annex C Table C-1 rows.
+func TestRATTypeFromGTP(t *testing.T) {
+	for gtp, want := range map[uint8]uint32{1: 1000, 2: 1001, 3: 0, 4: 1002, 6: 1004, 7: 1, 8: 1005} {
+		if got, ok := RATTypeFromGTP(gtp); !ok || got != want {
+			t.Errorf("RATTypeFromGTP(%d) = %d, %v; want %d", gtp, got, ok, want)
+		}
+	}
+	for _, gtp := range []uint8{0, 5, 9, 10, 255} {
+		if _, ok := RATTypeFromGTP(gtp); ok {
+			t.Errorf("RATTypeFromGTP(%d) mapped; Table C-1 has no row", gtp)
+		}
+	}
+}
+
+// TestSendCCRI_SubscribedAPNAMBR (audit M-3): TS 29.212 §4.5.1 "The PCEF
+// shall also include the APN-AMBR if available using the
+// APN-Aggregate-Max-Bitrate-DL/UL AVPs" — in QoS-Information, bits per
+// second, V set and M clear (Table 5.3.1); absent when not known.
+func TestSendCCRI_SubscribedAPNAMBR(t *testing.T) {
+	pcrf := newFakePCRF(t, successCCA)
+	defer pcrf.close()
+	c := dialTestClient(t, pcrf.ts.Addr, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := c.SendCCRI(ctx, CCRIParams{IMSI: "001010000000001", APN: "internet", APNAMBR: &policy.AMBR{UL: 1500, DL: 6000}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.SendCCRI(ctx, CCRIParams{IMSI: "001010000000002", APN: "internet"}); err != nil {
+		t.Fatal(err)
+	}
+	ccrs := pcrf.ccrsSnapshot()
+	if len(ccrs) != 2 {
+		t.Fatalf("%d CCRs", len(ccrs))
+	}
+	q, err := ccrs[0].FindAVP(avpQoSInformation, vendor3GPP)
+	if err != nil {
+		t.Fatalf("CCR-I without QoS-Information: %v", err)
+	}
+	g := q.Data.(*diam.GroupedAVP)
+	for code, want := range map[uint32]uint32{avpAPNAggregateMaxBitrateUL: 1500000, avpAPNAggregateMaxBitrateDL: 6000000} {
+		a := findChild(g, code, vendor3GPP)
+		if a == nil || uint32(a.Data.(datatype.Unsigned32)) != want {
+			t.Fatalf("AVP %d = %v, want %d bps", code, a, want)
+		}
+		if a.Flags&avp.Mbit != 0 || a.Flags&avp.Vbit == 0 {
+			t.Errorf("AVP %d flags %#x, want V set and M clear", code, a.Flags)
+		}
+	}
+	if _, err := ccrs[1].FindAVP(avpQoSInformation, vendor3GPP); err == nil {
+		t.Error("QoS-Information sent with no subscribed APN-AMBR")
 	}
 }

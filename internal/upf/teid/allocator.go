@@ -63,6 +63,14 @@ func (a *Allocator) Reserve(t uint32) bool {
 	return true
 }
 
+// InUse reports whether t is currently allocated or reserved.
+func (a *Allocator) InUse(t uint32) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	_, ok := a.used[t]
+	return ok
+}
+
 // Free releases a previously allocated TEID back to the pool.
 func (a *Allocator) Free(t uint32) {
 	if t == 0 {

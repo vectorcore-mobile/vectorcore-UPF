@@ -15,6 +15,7 @@ import (
 	"vectorcore-upf/internal/smf/gtpc"
 	"vectorcore-upf/internal/smf/ippool"
 	"vectorcore-upf/internal/smf/recovery"
+	"vectorcore-upf/internal/smf/s6b"
 	"vectorcore-upf/internal/smf/session"
 	"vectorcore-upf/internal/smf/teid"
 )
@@ -53,15 +54,45 @@ func (s *testServer) sendRecvRaw(t *testing.T, raw []byte) []byte {
 // declared peer Interface Type" architecture directly, not simulated.
 func newTestServer(t *testing.T, poolCIDR string, apn *gtpc.APN, s2bEnabled, s2aEnabled bool) *testServer {
 	t.Helper()
-	pool, err := ippool.New(poolCIDR)
-	if err != nil {
-		t.Fatalf("ippool.New: %v", err)
+	return newTestServerAPNs(t, poolCIDR, []*gtpc.APN{apn}, s2bEnabled, s2aEnabled)
+}
+
+// newTestServerAPNs is newTestServer with several APNs, each given its own
+// pool over poolCIDR.
+func newTestServerAPNs(t *testing.T, poolCIDR string, apnList []*gtpc.APN, s2bEnabled, s2aEnabled bool) *testServer {
+	t.Helper()
+	return newTestServerFull(t, poolCIDR, apnList, dataplane.NewStubProvisioner(testUPFAddr), s2bEnabled, s2aEnabled)
+}
+
+// testUPFAddr is the UPF S5/S8-U address the stub provisioner advertises.
+var testUPFAddr = netip.MustParseAddr("10.9.9.9")
+
+// newTestServerWith is newTestServerAPNs (S5/S8-C only) with a
+// caller-supplied provisioner, so a test can inspect it.
+func newTestServerWith(t *testing.T, poolCIDR string, apnList []*gtpc.APN, dp dataplane.Provisioner) *testServer {
+	t.Helper()
+	return newTestServerFull(t, poolCIDR, apnList, dp, false, false)
+}
+
+func newTestServerFull(t *testing.T, poolCIDR string, apnList []*gtpc.APN, dp dataplane.Provisioner, s2bEnabled, s2aEnabled bool) *testServer {
+	t.Helper()
+	return newTestServerS6b(t, poolCIDR, apnList, dp, nil, s2bEnabled, s2aEnabled)
+}
+
+// newTestServerS6b is newTestServerFull with an S6b client (nil: none).
+func newTestServerS6b(t *testing.T, poolCIDR string, apnList []*gtpc.APN, dp dataplane.Provisioner, s6bClient *s6b.Client, s2bEnabled, s2aEnabled bool) *testServer {
+	t.Helper()
+	apns := make(map[string]*gtpc.APN, len(apnList))
+	for _, apn := range apnList {
+		pool, err := ippool.New(poolCIDR)
+		if err != nil {
+			t.Fatalf("ippool.New: %v", err)
+		}
+		apn.Pool = pool
+		apns[apn.Name] = apn
 	}
-	apn.Pool = pool
-	apns := map[string]*gtpc.APN{apn.Name: apn}
-	dp := dataplane.NewStubProvisioner(netip.MustParseAddr("10.9.9.9"))
 	rc := recovery.New(0)
-	h := gtpc.New(session.NewManager(), teid.NewAllocator(), apns, netip.MustParseAddr("10.0.0.99"), rc, dp, nil, []gtpc.AccessConfig{
+	h := gtpc.New(session.NewManager(), teid.NewAllocator(), apns, netip.MustParseAddr("10.0.0.99"), rc, dp, s6bClient, []gtpc.AccessConfig{
 		gtpc.S5S8AccessConfig(true),
 		gtpc.S2BAccessConfig(s2bEnabled),
 		gtpc.S2AAccessConfig(s2aEnabled),
@@ -90,6 +121,10 @@ func newTestServer(t *testing.T, poolCIDR string, apn *gtpc.APN, s2bEnabled, s2a
 }
 
 func buildCSReq(seq uint32, imsi, apn string, pdnType uint8, peerTEID uint32, peerIFType uint8) []byte {
+	return buildCSReqEBI(seq, imsi, apn, pdnType, peerTEID, peerIFType, 5)
+}
+
+func buildCSReqEBI(seq uint32, imsi, apn string, pdnType uint8, peerTEID uint32, peerIFType uint8, ebi uint8) []byte {
 	h := message.Header{Version: 2, HasTEID: true, MessageType: message.MsgTypeCreateSessionRequest, TEID: 0, SequenceNumber: seq}
 	peerAddr := netip.MustParseAddr("10.1.1.1")
 	raw, _ := message.Marshal(h, []*ie.IE{
@@ -98,7 +133,7 @@ func buildCSReq(seq uint32, imsi, apn string, pdnType uint8, peerTEID uint32, pe
 		ie.NewFTEID(0, peerIFType, peerTEID, peerAddr),
 		ie.NewAPN(apn),
 		ie.NewPDNType(pdnType),
-		ie.NewBearerContext(0, ie.NewEBI(5), ie.NewBearerQoS(0, 9, 0, 9, 0, 0, 0, 0)),
+		ie.NewBearerContext(0, ie.NewEBI(ebi), ie.NewBearerQoS(0, 9, 0, 9, 0, 0, 0, 0)),
 	})
 	return raw
 }
@@ -152,8 +187,11 @@ func TestCreateSession_S5S8Accepted(t *testing.T) {
 // TestCreateSession_S2bAcceptedWhenEnabled proves S2b-declared traffic
 // (IFTypeS2BePDGGTPC) arriving on the SAME shared conn as S5/S8-C is
 // correctly dispatched and accepted when s2b is enabled, and that its
-// response uses S2b's own Interface Type values, with no Charging Id IE
-// (AccessConfig.SupportsChargingIDInResponse=false for S2b).
+// response uses S2b's own Interface Type values and carries a Charging Id
+// IE — TS 29.274 Table 7.2.2-2: "Charging Id | CO | This IE shall be
+// included on the S2a/S2b interface for ... Attach with GTP on S2b"
+// (audit M-2 turned on AccessConfig.SupportsChargingIDInResponse for S2b;
+// vectorcore-ePDG ignores IEs it does not read).
 func TestCreateSession_S2bAcceptedWhenEnabled(t *testing.T) {
 	s := newTestServer(t, "10.45.0.0/28", &gtpc.APN{Name: "internet"}, true, false)
 	raw := buildCSReq(1, "001010000000001", "internet", ie.PDNTypeIPv4, 0xBBBB0001, ie.IFTypeS2BePDGGTPC)
@@ -171,8 +209,8 @@ func TestCreateSession_S2bAcceptedWhenEnabled(t *testing.T) {
 	}
 	bc := ie.FindFirst(ies, ie.TypeBearerContext)
 	children, _ := bc.ChildIEs()
-	if ie.FindFirst(children, ie.TypeChargingID) != nil {
-		t.Fatal("S2b response Bearer Context must not carry a Charging Id IE")
+	if ie.FindFirst(children, ie.TypeChargingID) == nil {
+		t.Fatal("S2b response Bearer Context missing its Charging Id IE")
 	}
 }
 
@@ -253,9 +291,9 @@ func TestCreateSession_CrossAccessTypeCoexistLive(t *testing.T) {
 
 // TestCreateSession_SameAccessTypeReattachEvicts proves the other half of
 // the collision-key fix: a second Create Session for the same
-// [IMSI, AccessType] pair still evicts the prior one (this behavior is
-// unchanged from before the fix-up — only cross-access-type eviction was
-// wrong).
+// [IMSI, AccessType, EBI] triplet (both requests use EBI 5) still evicts
+// the prior one — only cross-access-type and different-EBI eviction were
+// wrong.
 func TestCreateSession_SameAccessTypeReattachEvicts(t *testing.T) {
 	s := newTestServer(t, "10.45.0.0/30", &gtpc.APN{Name: "internet"}, false, false) // one usable address
 	imsi := "001010000000001"
@@ -269,6 +307,94 @@ func TestCreateSession_SameAccessTypeReattachEvicts(t *testing.T) {
 	}
 	if s.handler.Sessions().Len() != 1 {
 		t.Fatalf("Sessions().Len() = %d, want 1 (re-attach replaces, not adds)", s.handler.Sessions().Len())
+	}
+}
+
+// smfControlTEID extracts the SMF's own control TEID (response instance 1,
+// the F-TEID TS 29.274 calls "PGW S5/S8-C F-TEID") from an accepted
+// Create Session Response.
+func smfControlTEID(t *testing.T, ies []*ie.IE) uint32 {
+	t.Helper()
+	f, err := ie.FindInstance(ies, ie.TypeFTEID, 1).FTEIDValue()
+	if err != nil {
+		t.Fatalf("PGW F-TEID: %v", err)
+	}
+	return f.TEID
+}
+
+// TestCreateSession_SecondPDNSameAccessTypeCoexists is
+// c1-multi-pdn-collision-key-fix.md's end-to-end proof: one UE opening
+// "internet" (EBI 5) and then "ims" (EBI 6) through the same SGW — the
+// normal VoLTE case, vectorcore-sgw forwarding each PDN's MME-assigned EBI
+// verbatim — gets two independent PDN connections. Deleting one must leave
+// the other fully addressable.
+func TestCreateSession_SecondPDNSameAccessTypeCoexists(t *testing.T) {
+	s := newTestServerAPNs(t, "10.45.0.0/28", []*gtpc.APN{{Name: "internet"}, {Name: "ims"}}, false, false)
+	imsi := "001010000000001"
+
+	cause, ies := acceptedCause(t, s.sendRecvRaw(t, buildCSReqEBI(1, imsi, "internet", ie.PDNTypeIPv4, 0xAAAA0001, ie.IFTypeS5S8CSGW, 5)))
+	if cause != ie.CauseRequestAccepted {
+		t.Fatalf("internet: cause = %d, want accepted", cause)
+	}
+	internetTEID := smfControlTEID(t, ies)
+	cause, ies = acceptedCause(t, s.sendRecvRaw(t, buildCSReqEBI(2, imsi, "ims", ie.PDNTypeIPv4, 0xAAAA0002, ie.IFTypeS5S8CSGW, 6)))
+	if cause != ie.CauseRequestAccepted {
+		t.Fatalf("ims: cause = %d, want accepted", cause)
+	}
+	imsTEID := smfControlTEID(t, ies)
+
+	if s.handler.Sessions().Len() != 2 {
+		t.Fatalf("Sessions().Len() = %d, want 2 — a second APN on the same access type must not evict the first", s.handler.Sessions().Len())
+	}
+	if internetTEID == imsTEID {
+		t.Fatalf("both PDN connections share control TEID %#x", internetTEID)
+	}
+	if sess, ok := s.handler.Sessions().GetByTEID(internetTEID); !ok || sess.APN != "internet" || sess.DefaultEBI != 5 {
+		t.Fatalf("internet session = %+v,%v, want APN internet on EBI 5", sess, ok)
+	}
+
+	dsRaw, _ := message.Marshal(message.Header{Version: 2, HasTEID: true, MessageType: message.MsgTypeDeleteSessionRequest, TEID: imsTEID, SequenceNumber: 3}, nil)
+	if cause, _ := acceptedCause(t, s.sendRecvRaw(t, dsRaw)); cause != ie.CauseRequestAccepted {
+		t.Fatalf("Delete Session (ims): cause = %d, want accepted", cause)
+	}
+	if s.handler.Sessions().Len() != 1 {
+		t.Fatalf("Sessions().Len() = %d, want 1 after deleting ims", s.handler.Sessions().Len())
+	}
+	mbRaw, _ := message.Marshal(message.Header{Version: 2, HasTEID: true, MessageType: message.MsgTypeModifyBearerRequest, TEID: internetTEID, SequenceNumber: 4}, nil)
+	if cause, _ := acceptedCause(t, s.sendRecvRaw(t, mbRaw)); cause != ie.CauseRequestAccepted {
+		t.Fatalf("Modify Bearer (internet) after deleting ims: cause = %d, want accepted — internet must survive", cause)
+	}
+}
+
+// TestCreateSession_DedicatedBearerEBICollisionRemovesBearerOnly covers TS
+// 29.274 §7.2.1's second PGW collision case: a new Create Session Request
+// whose EBI matches an existing PDN connection's *dedicated* bearer deletes
+// only that dedicated bearer context, not the PDN connection.
+func TestCreateSession_DedicatedBearerEBICollisionRemovesBearerOnly(t *testing.T) {
+	s := newTestServerAPNs(t, "10.45.0.0/28", []*gtpc.APN{{Name: "internet"}, {Name: "ims"}}, false, false)
+	imsi := "001010000000001"
+
+	_, ies := acceptedCause(t, s.sendRecvRaw(t, buildCSReqEBI(1, imsi, "internet", ie.PDNTypeIPv4, 0xAAAA0001, ie.IFTypeS5S8CSGW, 5)))
+	internet, ok := s.handler.Sessions().GetByTEID(smfControlTEID(t, ies))
+	if !ok {
+		t.Fatal("internet session not found")
+	}
+	if !s.handler.Sessions().PutDedicatedBearer(internet, session.DedicatedBearer{EBI: 6, Slot: 1, QCI: 1}) {
+		t.Fatal("PutDedicatedBearer = false")
+	}
+
+	cause, _ := acceptedCause(t, s.sendRecvRaw(t, buildCSReqEBI(2, imsi, "ims", ie.PDNTypeIPv4, 0xAAAA0002, ie.IFTypeS5S8CSGW, 6)))
+	if cause != ie.CauseRequestAccepted {
+		t.Fatalf("ims on EBI 6: cause = %d, want accepted", cause)
+	}
+	if s.handler.Sessions().Len() != 2 {
+		t.Fatalf("Sessions().Len() = %d, want 2 — the PDN connection owning the colliding dedicated bearer must survive", s.handler.Sessions().Len())
+	}
+	if db, ok := s.handler.Sessions().DedicatedBearer(internet, 6); ok {
+		t.Fatalf("internet's dedicated bearer = %+v, want none — it collided with the new EBI 6", db)
+	}
+	if got, ok := s.handler.Sessions().Get(imsi, session.AccessTypeS5S8, 6); !ok || got.APN != "ims" {
+		t.Fatalf("Get(EBI 6) = %+v,%v, want the new ims session", got, ok)
 	}
 }
 

@@ -180,3 +180,33 @@ func FuzzParseCreateSessionRequest(f *testing.F) {
 		_, _ = message.ParseCreateSessionRequest(h, ies)
 	})
 }
+
+// TestMarshalCreateSessionResponse_APNAMBR (audit M-3): Table 7.2.2-1
+// "Aggregate Maximum Bit Rate (APN-AMBR) | C | ... if the received
+// APN-AMBR has been modified by the PCRF" — instance 0, only when given.
+func TestMarshalCreateSessionResponse_APNAMBR(t *testing.T) {
+	req := &message.CreateSessionRequest{Header: message.Header{SequenceNumber: 1}}
+	for _, withAMBR := range []bool{false, true} {
+		var p message.CreateSessionResponseParams
+		if withAMBR {
+			p.APNAMBR = ie.NewAMBR(3000, 9000)
+		}
+		raw, err := message.MarshalCreateSessionResponse(req, ie.CauseRequestAccepted, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, ies, err := message.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := ie.FindFirst(ies, ie.TypeAMBR)
+		if (a != nil) != withAMBR {
+			t.Fatalf("withAMBR=%v: AMBR IE %v", withAMBR, a)
+		}
+		if a != nil {
+			if ul, dl, _ := a.AMBRValue(); ul != 3000 || dl != 9000 || a.Instance != 0 {
+				t.Fatalf("AMBR %d/%d instance %d", ul, dl, a.Instance)
+			}
+		}
+	}
+}

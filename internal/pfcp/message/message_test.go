@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"net/netip"
 	"testing"
+	"time"
 
 	"vectorcore-upf/internal/pfcp/ie"
 	"vectorcore-upf/internal/pfcp/message"
@@ -547,5 +548,74 @@ func FuzzParseSessionReportRequest(f *testing.F) {
 			}
 		}()
 		_, _ = message.ParseSessionReportRequest(data)
+	})
+}
+
+// TestSessionDeletionResponse_UsageReportsWire: golden bytes for a Session
+// Deletion Response carrying one type-79 Usage Report (Table 7.5.7.1-1 /
+// 7.5.7.2-1), derived by hand from the header layout (Figure 7.2.2.3-1:
+// flags 0x21 = version 1, S=1) and IE TLV layout (type 2 octets, length 2
+// octets): Cause (19, len 1, Request accepted = 1) + Usage Report (79,
+// len 8) { URR ID (81, len 4, 1) }. Message length = 12 (SEID+seq+spare)
+// + 5 + 12 = 29.
+func TestSessionDeletionResponse_UsageReportsWire(t *testing.T) {
+	ur := ie.NewUsageReportDeletion(ie.NewURRID(1))
+	got, err := message.MarshalSessionDeletionResponse(0x010203, 0x1122334455667788, ie.CauseRequestAccepted, ur)
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	want := []byte{
+		0x21, 55, 0x00, 29,
+		0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+		0x01, 0x02, 0x03, 0x00,
+		0x00, 19, 0x00, 0x01, 0x01,
+		0x00, 79, 0x00, 0x08,
+		0x00, 81, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01,
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("got  % x\nwant % x", got, want)
+	}
+	resp, err := message.ParseSessionDeletionResponse(got)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if len(resp.UsageReports) != 1 || resp.UsageReports[0].Type != ie.TypeUsageReportDeletion {
+		t.Fatalf("UsageReports = %+v, want one type-79 IE", resp.UsageReports)
+	}
+	// C1: Usage Report is C — absence must not be rejected.
+	noUR, _ := message.MarshalSessionDeletionResponse(1, 1, ie.CauseRequestAccepted)
+	if resp, err := message.ParseSessionDeletionResponse(noUR); err != nil || len(resp.UsageReports) != 0 {
+		t.Fatalf("Parse without Usage Report = %+v, %v — want accepted, no reports", resp, err)
+	}
+}
+
+func FuzzParseSessionDeletionResponse(f *testing.F) {
+	ur := ie.NewUsageReportDeletion(
+		ie.NewURRID(1),
+		ie.NewURSEQN(3),
+		ie.NewUsageReportTrigger(ie.UsageReportTrigger{Termination: true}),
+		ie.NewStartTime(time.Unix(1700000000, 0)),
+		ie.NewEndTime(time.Unix(1700000100, 0)),
+		ie.NewVolumeMeasurement(ie.Volume{HasTotal: true, Total: 300, HasUL: true, UL: 100, HasDL: true, DL: 200}),
+	)
+	for _, urs := range [][]*ie.IE{nil, {ur}, {ur, ur}} {
+		if raw, err := message.MarshalSessionDeletionResponse(1, 0xC0FFEE, ie.CauseRequestAccepted, urs...); err == nil {
+			f.Add(raw)
+		}
+	}
+	f.Add([]byte{0x21, 55, 0, 12, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("ParseSessionDeletionResponse panicked on % x: %v", data, r)
+			}
+		}()
+		resp, err := message.ParseSessionDeletionResponse(data)
+		if err != nil {
+			return
+		}
+		for _, u := range resp.UsageReports {
+			_, _ = u.Children()
+		}
 	})
 }

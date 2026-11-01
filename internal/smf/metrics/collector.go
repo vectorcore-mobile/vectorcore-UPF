@@ -16,6 +16,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 
+	"vectorcore-upf/internal/gtpv2/ie"
 	"vectorcore-upf/internal/smf/session"
 )
 
@@ -38,6 +39,7 @@ type Collector struct {
 	sessionsActive *prometheus.Desc
 	sessionInfo    *prometheus.Desc
 	pfcpPeerUp     *prometheus.Desc
+	secondaryRAT   *prometheus.Desc
 }
 
 // New creates a Collector. sessions and peerUp must be non-nil.
@@ -63,6 +65,15 @@ func New(sessions SessionSource, peerUp PeerStatusFunc) *Collector {
 			"1 if this SMF's PFCP association with the UPF is currently established, 0 otherwise.",
 			nil, nil,
 		),
+		// Audit M-1: the Secondary RAT (e.g. NR) volumes the SGW reported
+		// in Modify Bearer (TS 29.274 §8.132), per active session. Not
+		// charged yet (audit M-19), so this is the only place they show.
+		secondaryRAT: prometheus.NewDesc(
+			"vectorcore_smf_session_secondary_rat_octets",
+			"Secondary RAT (e.g. NR) octets reported for an active session in Secondary RAT Usage Data Reports (not charged).",
+			[]string{"imsi", "apn", "default_ebi", "rat", "direction"},
+			nil,
+		),
 	}
 }
 
@@ -70,6 +81,7 @@ func (c *Collector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.sessionsActive
 	ch <- c.sessionInfo
 	ch <- c.pfcpPeerUp
+	ch <- c.secondaryRAT
 }
 
 func (c *Collector) Collect(ch chan<- prometheus.Metric) {
@@ -84,10 +96,28 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 			strconv.FormatUint(uint64(s.UPFProvisioned.FTEID.TEID), 10),
 			strconv.FormatUint(s.UPFProvisioned.SEID, 10),
 		)
+		for _, u := range s.SecondaryRATUsage {
+			ebi := strconv.Itoa(int(s.DefaultEBI))
+			rat := secondaryRATName(u.RATType)
+			ch <- prometheus.MustNewConstMetric(c.secondaryRAT, prometheus.GaugeValue, float64(u.UL), s.IMSI, s.APN, ebi, rat, "uplink")
+			ch <- prometheus.MustNewConstMetric(c.secondaryRAT, prometheus.GaugeValue, float64(u.DL), s.IMSI, s.APN, ebi, rat, "downlink")
+		}
 	}
 	up := 0.0
 	if c.peerUp() {
 		up = 1.0
 	}
 	ch <- prometheus.MustNewConstMetric(c.pfcpPeerUp, prometheus.GaugeValue, up)
+}
+
+// secondaryRATName labels a Secondary RAT Type (TS 29.274 Table 8.132-1:
+// "NR | 0", "Unlicensed Spectrum | 1", "<spare> | 2-255").
+func secondaryRATName(t uint8) string {
+	switch t {
+	case ie.SecondaryRATTypeNR:
+		return "nr"
+	case ie.SecondaryRATTypeUnlicensed:
+		return "unlicensed"
+	}
+	return strconv.Itoa(int(t))
 }

@@ -183,6 +183,64 @@ func TestFrame_AdjustAck_UpdatesChecksum(t *testing.T) {
 	}
 }
 
+// FuzzParseFrame exercises ParseFrame against arbitrary bytes — the real
+// caller (runner.go's handleFrame) feeds it raw frames read straight off
+// the enrichment ring buffer, i.e. genuine subscriber traffic diverted by
+// ACTION_ENRICH, not bytes this project already validated. ParseFrame's
+// own hand-rolled Ethernet/IPv4/UDP/GTP-U/TCP offset arithmetic (no
+// stdlib packet parser involved) is exactly the kind of manual
+// bounds-checking this project's other wire parsers have found real bugs
+// in via fuzzing elsewhere. On a successful parse, this also exercises
+// every accessor and mutator handleFrame itself calls afterward (FlowKey,
+// Flags, DestPort/SrcPort, TEID, Payload, AdjustSeq, AdjustAck, Rebuild)
+// so a panic reachable only through one of those — not ParseFrame's own
+// bounds checks — is caught too.
+func FuzzParseFrame(f *testing.F) {
+	f.Add(buildTestFrame(&testing.T{}, []byte("GET /mms HTTP/1.1\r\nHost: mmsc.example\r\n\r\n"), 0xAABBCCDD, 51000, 80, 1000, 2000, 0))
+	f.Add(buildTestFrame(&testing.T{}, nil, 1, 51000, 80, 0, 0, 0))
+	f.Add(buildTestFrame(&testing.T{}, []byte("x"), 1, 80, 51000, 5000, 2000, 0)) // downlink-shaped (src=80)
+
+	// A frame with the GTP-U extension-header flag set — a real, valid
+	// wire shape ParseFrame deliberately declines to parse (out of
+	// scope), exercised here as a seed since it's a meaningfully
+	// different code path than plain rejection-by-truncation.
+	withExtHeader := buildTestFrame(&testing.T{}, []byte("x"), 1, 1, 80, 0, 0, 0)
+	withExtHeader[ethHeaderLen+ipv4HeaderLen+udpHeaderLen] |= 0x04
+	f.Add(withExtHeader)
+
+	// Truncated at every header boundary this parser walks through.
+	full := buildTestFrame(&testing.T{}, []byte("payload"), 1, 51000, 80, 1, 2, 0)
+	for _, cut := range []int{0, 1, ethHeaderLen, ethHeaderLen + ipv4HeaderLen, ethHeaderLen + ipv4HeaderLen + udpHeaderLen,
+		ethHeaderLen + ipv4HeaderLen + udpHeaderLen + gtpuHeaderLen,
+		ethHeaderLen + ipv4HeaderLen + udpHeaderLen + gtpuHeaderLen + ipv4HeaderLen} {
+		if cut <= len(full) {
+			f.Add(full[:cut])
+		}
+	}
+
+	f.Fuzz(func(t *testing.T, raw []byte) {
+		frame, ok := ParseFrame(raw)
+		if !ok {
+			return
+		}
+		_ = frame.TEID()
+		_ = frame.DestPort()
+		_ = frame.SrcPort()
+		_ = frame.Payload()
+		_ = frame.FlowKey()
+		_ = frame.SeqNum()
+		_ = frame.AckNum()
+		_ = frame.Flags()
+
+		frame.AdjustSeq(7)
+		frame.AdjustAck(-7)
+
+		if _, err := frame.Rebuild([]byte("enriched-payload")); err != nil {
+			return // an oversized rebuild is a legitimate rejected case, not a bug
+		}
+	})
+}
+
 func TestFrame_FlowKey_ReverseMatchesOppositeDirection(t *testing.T) {
 	// buildTestFrame always sets inner src=UE/dst=origin regardless of
 	// port arguments, so a genuine reverse-direction frame (src=origin,

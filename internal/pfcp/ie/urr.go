@@ -14,7 +14,9 @@
 // internal/upf/metrics.StatsReader, not elapsed time or discrete events).
 // Reporting Triggers / Usage Report Trigger are scoped to VOLTH (Volume
 // Threshold) and VOLQU (Volume Quota) — the two triggers a byte-counter
-// poll can actually detect. PERIO, TIMTH/TIMQU, QUHTI, START/STOPT,
+// poll can actually detect — plus the Usage-Report-Trigger-only TERMR
+// (Termination Report) for the final report in a Session Deletion
+// Response. PERIO, TIMTH/TIMQU, QUHTI, START/STOPT,
 // DROTH, LIUSA, ENVCL, MACAR, EVETH/EVEQU are all encodable (full flag
 // byte helpers below) but this project never sets or expects them this
 // phase.
@@ -23,6 +25,7 @@ package ie
 import (
 	"encoding/binary"
 	"fmt"
+	"time"
 )
 
 // URR IE type codes per TS 29.244 Rel-15 Table 8.1.2-1, extracted from
@@ -45,10 +48,20 @@ const (
 	TypeURSEQN              uint16 = 104 // "104 | UR-SEQN | Fixed Length / Clause 8.2.71 | 4"
 	// TypeUsageReport is the "Usage Report IE within PFCP Session Report
 	// Request" (Table 7.5.8.3-1 header: "Usage Report IE Type = 80
-	// (decimal)"). Also reused (per TS 29.244) as the Usage Report IE
-	// within Session Modification/Deletion Response — same type number,
-	// this project only builds/parses the Session Report Request shape.
+	// (decimal)"; Table 8.1.2-1: "80 | Usage Report (Session Report
+	// Request)"). Each message that carries a Usage Report has its own type
+	// number — see TypeUsageReportDeletion.
 	TypeUsageReport uint16 = 80
+	// TypeUsageReportDeletion is the Usage Report IE within PFCP Session
+	// Deletion Response — Table 7.5.7.2-1 header: "Usage Report IE Type =
+	// 79 (decimal)"; Table 8.1.2-1: "79 | Usage Report (Session Deletion
+	// Response) | Extendable / Table 7.5.7.2-1".
+	TypeUsageReportDeletion uint16 = 79
+	// TypeStartTime/TypeEndTime — Table 8.1.2-1: "75 | Start Time |
+	// Extendable / Clause 8.2.52 | 4", "76 | End Time | Extendable /
+	// Clause 8.2.53 | 4".
+	TypeStartTime uint16 = 75
+	TypeEndTime   uint16 = 76
 )
 
 // NewURRID builds a URR ID IE per TS 29.244 Rel-15 §8.2.54: same 4-byte
@@ -108,6 +121,13 @@ func (i *IE) MeasurementMethodIsVolume() (bool, error) {
 const (
 	reportingTriggerVOLTH       uint8 = 0x02 // Octet 5, bit 2
 	reportingTriggerVOLQUOctet6 uint8 = 0x01 // Octet 6, bit 1
+	// usageReportTriggerTERMROctet6 — Figure 8.2.41-1 octet 6 "EVETH |
+	// MACAR | ENVCL | MONIT | TERMR | LIUSA | TIMQU | VOLQU" (bits 8..1):
+	// "Bit 4 – TERMR (Termination Report): when set to "1", this indicates
+	// a usage report being reported (in a PFCP Session Deletion Response)
+	// for a URR due to the termination of the PFCP session". Usage Report
+	// Trigger only — TERMR is not a Reporting Triggers bit.
+	usageReportTriggerTERMROctet6 uint8 = 0x08
 )
 
 // NewReportingTriggersVolume builds a Reporting Triggers IE requesting
@@ -123,6 +143,9 @@ func NewReportingTriggersVolume() *IE {
 type UsageReportTrigger struct {
 	VolumeThreshold bool
 	VolumeQuota     bool
+	// Termination is TERMR (Octet 6 bit 4): the final report for a URR in
+	// a PFCP Session Deletion Response.
+	Termination bool
 }
 
 // NewUsageReportTrigger builds a Usage Report Trigger IE from t (Octet 7's
@@ -135,6 +158,9 @@ func NewUsageReportTrigger(t UsageReportTrigger) *IE {
 	}
 	if t.VolumeQuota {
 		o6 |= reportingTriggerVOLQUOctet6
+	}
+	if t.Termination {
+		o6 |= usageReportTriggerTERMROctet6
 	}
 	return &IE{Type: TypeUsageReportTrigger, Value: []byte{o5, o6}}
 }
@@ -154,6 +180,7 @@ func (i *IE) UsageReportTriggerValue() (UsageReportTrigger, error) {
 	return UsageReportTrigger{
 		VolumeThreshold: i.Value[0]&reportingTriggerVOLTH != 0,
 		VolumeQuota:     i.Value[1]&reportingTriggerVOLQUOctet6 != 0,
+		Termination:     i.Value[1]&usageReportTriggerTERMROctet6 != 0,
 	}, nil
 }
 
@@ -340,3 +367,51 @@ func NewRemoveURR(children ...*IE) *IE { return newGrouped(TypeRemoveURR, childr
 // if a volume measurement needs to be reported") — this project always
 // includes it (byte counting is its only measurement method).
 func NewUsageReport(children ...*IE) *IE { return newGrouped(TypeUsageReport, children...) }
+
+// NewUsageReportDeletion builds a Usage Report IE within PFCP Session
+// Deletion Response per TS 29.244 Rel-15 Table 7.5.7.2-1, type=79. Same
+// M/C children as NewUsageReport (URR ID, UR-SEQN, Usage Report Trigger M;
+// Start/End Time and Volume Measurement C).
+func NewUsageReportDeletion(children ...*IE) *IE {
+	return newGrouped(TypeUsageReportDeletion, children...)
+}
+
+// ntpUnixOffset is the seconds between the NTP epoch (1900-01-01) and the
+// Unix epoch (1970-01-01) — §8.2.52/§8.2.53 NOTE: "The encoding is
+// defined as the time in seconds relative to 00:00:00 on 1 January 1900."
+const ntpUnixOffset = 2208988800
+
+func newNTPTime(t uint16, at time.Time) *IE {
+	val := make([]byte, 4)
+	binary.BigEndian.PutUint32(val, uint32(at.Unix()+ntpUnixOffset))
+	return &IE{Type: t, Value: val}
+}
+
+func ntpTimeValue(i *IE, wantType uint16, name string) (time.Time, error) {
+	if i.Type != wantType {
+		return time.Time{}, fmt.Errorf("IE type %d is not %s (%d)", i.Type, name, wantType)
+	}
+	if len(i.Value) < 4 {
+		return time.Time{}, fmt.Errorf("%s IE too short: %d bytes", name, len(i.Value))
+	}
+	return time.Unix(int64(binary.BigEndian.Uint32(i.Value[0:4]))-ntpUnixOffset, 0).UTC(), nil
+}
+
+// NewStartTime builds a Start Time IE per TS 29.244 Rel-15 §8.2.52 Figure
+// 8.2.52-1: octets 5-8 "shall be encoded in the same format as the first
+// four octets of the 64-bit timestamp format as defined in clause 6 of
+// IETF RFC 5905". Table 7.5.7.2-1/7.5.8.3-1: C, "This IE shall be
+// present, except if the Usage Report Trigger indicates 'Start of
+// Traffic', 'Stop of Traffic' or 'MAC Addresses Reporting'" — i.e. always,
+// for the volume/termination triggers this project reports.
+func NewStartTime(at time.Time) *IE { return newNTPTime(TypeStartTime, at) }
+
+// StartTimeValue decodes a Start Time IE.
+func (i *IE) StartTimeValue() (time.Time, error) { return ntpTimeValue(i, TypeStartTime, "Start Time") }
+
+// NewEndTime builds an End Time IE per TS 29.244 Rel-15 §8.2.53 Figure
+// 8.2.53-1 (same encoding and presence condition as NewStartTime).
+func NewEndTime(at time.Time) *IE { return newNTPTime(TypeEndTime, at) }
+
+// EndTimeValue decodes an End Time IE.
+func (i *IE) EndTimeValue() (time.Time, error) { return ntpTimeValue(i, TypeEndTime, "End Time") }

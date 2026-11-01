@@ -36,8 +36,10 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"time"
 
 	"vectorcore-upf/internal/gtpv2/ie"
+	"vectorcore-upf/internal/panicguard"
 	"vectorcore-upf/internal/smf/dataplane"
 	"vectorcore-upf/internal/smf/gx"
 	"vectorcore-upf/internal/smf/gy"
@@ -60,6 +62,10 @@ type PeerQoS struct {
 // behaves when Gx/Gy are unconfigured.
 type Params struct {
 	IMSI, APNName string
+	// IPCANType is the Gx IP-CAN-Type for this session's access (audit
+	// M-2: gx.IPCANType3GPPEPS for S5/S8, gx.IPCANTypeNon3GPPEPS for
+	// S2a/S2b); zero sends 3GPP-EPS.
+	IPCANType uint32
 	// MSISDN (Stage F Phase 14) is this session's MSISDN, if the SGW/ePDG/
 	// TWAN's Create Session Request carried one — the only source
 	// attribute internal/smf/policy.HeaderEnrichmentRule currently
@@ -77,17 +83,39 @@ type Params struct {
 	UEIPv6  netip.Addr
 	EBI     uint8
 	PeerQoS PeerQoS
+	// SubscribedAPNAMBR is the Create Session Request's APN-AMBR (audit
+	// M-3; TS 29.274 Table 7.2.1-1 "Aggregate Maximum Bit Rate
+	// (APN-AMBR)"), nil if absent.
+	SubscribedAPNAMBR *policy.AMBR
 
-	Policy                  policy.Rule
+	// Policy is this APN's always-on local marking/enrichment config
+	// (DSCP-by-QCI, header enrichment) — applied regardless of Gx status.
+	Policy policy.Rule
+	// FallbackPolicy is this APN's named local_policy entry, or nil if the
+	// APN set no fallback_local_policy (config validation guarantees a
+	// non-nil value here only ever comes from a real, existing
+	// local_policy entry). Only consulted when GxClient is non-nil and its
+	// CCR-I fails — see Establish's own doc comment and
+	// policy.FallbackPolicy's doc comment for the full design.
+	FallbackPolicy          *policy.FallbackPolicy
 	NetworkInstance         string
 	UplinkFTEID             dataplane.FTEID
 	ChargingEnabled         bool
 	InitialVolumeQuotaBytes uint64
 
+	// GxClient nil means Gx is disabled for this access front-end or
+	// deployment; when non-nil, a CCR-I failure rejects the Create Session
+	// (Cause=System Failure) unless FallbackPolicy is set, in which case
+	// Establish falls back to that named policy's AMBR/DedicatedBearer
+	// instead (the user's explicit decision after further design
+	// discussion: this deployment's PCRF is converged into its HSS, so a
+	// Gx-unreachable condition means a much larger outage than this SMF
+	// should silently degrade past by default — but an operator can still
+	// opt a specific APN into a named local fallback, RFC 4006 §5.7's CCFH
+	// concept in spirit, see policy.FallbackPolicy's doc comment).
 	GxClient   *gx.Client
-	GxFallback string // "reject" or "static" — meaningless if GxClient is nil
 	GyClient   *gy.Client
-	GyFallback string // "reject" or "static" — meaningless if GyClient is nil
+	GyFallback string // "reject" or "static" — meaningless if GyClient is nil; Gy (OCS) is untouched, unrelated to the Gx/HSS-PCRF convergence reasoning above
 
 	Provisioner dataplane.Provisioner
 	Log         *slog.Logger
@@ -105,6 +133,30 @@ type Result struct {
 	GxSessionID string
 	GxRules     []policy.DynamicRule
 	GySessionID string
+	// GyFinalUnit/GyValidity (audit C-4) are the CCA-I's
+	// Final-Unit-Indication (nil if none) and Validity-Time.
+	// GyRestrictNow is set when the CCA-I granted nothing but asked for
+	// REDIRECT or RESTRICT_ACCESS — RFC 4006 §8.34: "This indicates to the
+	// Diameter credit-control client to execute the specified action
+	// immediately". The session was provisioned with a zero quota and the
+	// quota action, so the UPF already applies it; the caller installs the
+	// allow-list.
+	GyFinalUnit   *gy.FinalUnit
+	GyValidity    time.Duration
+	GyRestrictNow bool
+	// FallbackDedicatedBearer is set only when Gx CCR-I failed and
+	// Params.FallbackPolicy was configured with a DedicatedBearer — the
+	// caller (internal/smf/gtpc.Handler) triggers dedicated-bearer creation
+	// from this the same way it already does from a Gx-provided
+	// DynamicRule, just from the opposite (Gx-failed) branch. nil in every
+	// other case (Gx succeeded, Gx disabled, or no FallbackPolicy set).
+	FallbackDedicatedBearer *policy.DedicatedBearerRule
+	// APNAMBR is the APN-AMBR the session was provisioned with (nil:
+	// none) and APNAMBRByPCRF whether the PCRF's CCA-I set it to a value
+	// other than the subscribed one — TS 29.274 Table 7.2.2-1 then puts it
+	// in the Create Session Response (audit M-3).
+	APNAMBR       *policy.AMBR
+	APNAMBRByPCRF bool
 }
 
 // Failure is Establish's error type — Cause is the exact GTPv2-C cause
@@ -125,11 +177,25 @@ func fail(cause uint8, msg string) *Failure { return &Failure{Cause: cause, msg:
 // in this same call fails), and provisions the PFCP dataplane. On success
 // the caller still owns constructing and Put-ing its own session.Session
 // and, only after Put succeeds, calling SendRadiusStart.
+//
+// Gx CCR-I failure: rejects (Cause=System Failure) unless
+// Params.FallbackPolicy is set, in which case Establish applies that named
+// policy's AMBR (as the session's MBR cap) and returns its
+// DedicatedBearer via Result.FallbackDedicatedBearer for the caller to act
+// on — see policy.FallbackPolicy's doc comment for the full design and its
+// RFC 4006 §5.7 CCFH grounding.
 func Establish(ctx context.Context, p Params) (*Result, error) {
+	// Audit M-3: the session QER's MBR is the APN-AMBR (TS 29.244 Table
+	// 7.5.2.5-1: "the APN-AMBR, for a QER that is referenced by all the
+	// PDRs of the non-GBR bearers of a PDN connection") — TS 23.401
+	// §4.7.3: "The subscribed APN-AMBR ... applies as APN-AMBR unless the
+	// APN-AMBR is modified by ... the PDN GW, based on local policy ... or
+	// PCRF interactions." Before audit M-3 it was the default bearer's
+	// Bearer QoS MBR, a GBR-bearer field (normally 0), and the APN-AMBR IE
+	// was ignored. Baseline: the subscribed value; Gx below may replace it.
+	apnAMBR := p.SubscribedAPNAMBR
+	var byPCRF bool
 	sessQoS := dataplane.SessionQoS{}
-	if mbrUL, mbrDL, ok := p.Policy.EffectiveMBR(p.PeerQoS.MBRUL, p.PeerQoS.MBRDL); ok {
-		sessQoS.HasMBR, sessQoS.MBRUL, sessQoS.MBRDL = true, mbrUL, mbrDL
-	}
 	if dscp, ok := p.Policy.DSCPForQCI(p.PeerQoS.QCI); ok {
 		sessQoS.HasDSCP, sessQoS.DSCP = true, dscp
 	}
@@ -163,19 +229,40 @@ func Establish(ctx context.Context, p Params) (*Result, error) {
 	// this deployment.
 	var gxSessionID string
 	var gxRules []policy.DynamicRule
+	var fallbackDedicatedBearer *policy.DedicatedBearerRule
 	if p.GxClient != nil {
-		ccaRes, ccErr := p.GxClient.SendCCRI(ctx, gx.CCRIParams{IMSI: p.IMSI, APN: p.APNName, UEIP: netIP(p.UEIP)})
+		ccaRes, ccErr := p.GxClient.SendCCRI(ctx, gx.CCRIParams{IMSI: p.IMSI, APN: p.APNName, UEIP: netIP(p.UEIP), IPCANType: p.IPCANType, APNAMBR: p.SubscribedAPNAMBR})
 		switch {
 		case ccErr != nil, ccaRes != nil && ccaRes.ResultCode != 2001:
-			p.Log.Warn(p.LogPrefix+": Gx CCR-I failed", "imsi", p.IMSI, "apn", p.APNName, "fallback", p.GxFallback, "error", ccErr)
-			if p.GxFallback == "reject" {
-				return nil, fail(ie.CauseSystemFailure, "gx CCR-I failed and fallback=reject")
+			if p.FallbackPolicy == nil {
+				p.Log.Warn(p.LogPrefix+": Gx CCR-I failed, rejecting (no fallback_local_policy configured for this APN)", "imsi", p.IMSI, "apn", p.APNName, "error", ccErr)
+				return nil, fail(ie.CauseSystemFailure, "gx CCR-I failed")
 			}
-			// fallback == "static": proceed on the locally-resolved sessQoS above.
+			p.Log.Warn(p.LogPrefix+": Gx CCR-I failed, falling back to this APN's local_policy", "imsi", p.IMSI, "apn", p.APNName, "error", ccErr)
+			// The local policy caps the subscribed APN-AMBR (EffectiveMBR:
+			// the stricter of the two per direction).
+			var sub policy.AMBR
+			if p.SubscribedAPNAMBR != nil {
+				sub = *p.SubscribedAPNAMBR
+			}
+			apnAMBR = nil
+			if ul, dl, ok := p.FallbackPolicy.AMBR.EffectiveMBR(sub.UL, sub.DL); ok {
+				apnAMBR = &policy.AMBR{UL: ul, DL: dl}
+			}
+			fallbackDedicatedBearer = p.FallbackPolicy.DedicatedBearer
 		default:
 			gxSessionID = ccaRes.GxSessionID
 			gxRules = ccaRes.Rules
+			if a := ccaRes.APNAMBR; a != nil {
+				// TS 29.212 §5.3.39: "When provided in a CC-Answer, it
+				// indicates the maximum bandwidth authorized by PCRF."
+				byPCRF = p.SubscribedAPNAMBR == nil || *a != *p.SubscribedAPNAMBR
+				apnAMBR = a
+			}
 		}
+	}
+	if apnAMBR != nil && (apnAMBR.UL != 0 || apnAMBR.DL != 0) {
+		sessQoS.HasMBR, sessQoS.MBRUL, sessQoS.MBRDL = true, apnAMBR.UL, apnAMBR.DL
 	}
 
 	// Stage C Phase 10b: Gy CCR-I, same TS 23.203 §7.2 reasoning — the
@@ -183,23 +270,59 @@ func Establish(ctx context.Context, p Params) (*Result, error) {
 	// resources. quotaBytes starts as the local static fallback and is
 	// overridden by the OCS's Granted-Service-Unit when Gy succeeds.
 	var gySessionID string
+	var gyFinal *gy.FinalUnit
+	var gyValidity time.Duration
+	var quotaAction *dataplane.QuotaAction
+	var restrictNow bool
 	quotaBytes := p.InitialVolumeQuotaBytes
 	if p.ChargingEnabled && p.GyClient != nil {
 		ccaRes, ccErr := p.GyClient.SendCCRI(ctx, gy.CCRIParams{
 			IMSI: p.IMSI, APN: p.APNName, UEIP: netIP(p.UEIP), RequestedTotalOctets: p.InitialVolumeQuotaBytes,
 		})
 		switch {
-		case ccErr != nil, ccaRes != nil && ccaRes.ResultCode != 2001:
+		case ccErr != nil:
 			p.Log.Warn(p.LogPrefix+": Gy CCR-I failed", "imsi", p.IMSI, "apn", p.APNName, "fallback", p.GyFallback, "error", ccErr)
 			if p.GyFallback == "reject" {
-				terminateGx(ctx, p.GxClient, gxSessionID)
+				terminateGx(p.Log, p.GxClient, gxSessionID)
 				return nil, fail(ie.CauseSystemFailure, "gy CCR-I failed and fallback=reject")
 			}
 			// fallback == "static": proceed on quotaBytes as already set above.
+		case ccaRes.ResultCode != 2001:
+			// Audit C-4: the OCS answered and denied the service (e.g.
+			// 4012 DIAMETER_CREDIT_LIMIT_REACHED). gy.fallback covers an
+			// unreachable OCS only; a denial is never overridden by a local
+			// quota. TS 29.274 Table 8.4-1: "94 | Request rejected (reason
+			// not specified)". No credit-control session was established,
+			// so no CCR-T.
+			p.Log.Warn(p.LogPrefix+": Gy CCR-I denied by the OCS, rejecting", "imsi", p.IMSI, "apn", p.APNName, "result_code", ccaRes.ResultCode)
+			terminateGx(p.Log, p.GxClient, gxSessionID)
+			return nil, fail(ie.CauseRequestRejected, "gy CCR-I denied")
 		default:
 			gySessionID = ccaRes.GySessionID
-			if ccaRes.HasGrant {
+			gyFinal, gyValidity = ccaRes.FinalUnit, ccaRes.ValidityTime
+			act := FinalAction(gyFinal, p.Provisioner)
+			switch {
+			case ccaRes.HasGrant && ccaRes.GrantedTotalOctets > 0:
 				quotaBytes = ccaRes.GrantedTotalOctets
+				if act != ActionTerminate {
+					quotaAction = QuotaActionFor(gyFinal)
+				}
+			case gyFinal != nil && act != ActionTerminate:
+				// RFC 4006 §8.34: no Granted-Service-Unit with REDIRECT or
+				// RESTRICT_ACCESS — "execute the specified action
+				// immediately". A zero quota makes the UPF apply the quota
+				// action at once (TS 29.244 §5.2.2.3.1).
+				quotaBytes, quotaAction, restrictNow = 0, QuotaActionFor(gyFinal), true
+			default:
+				// TS 32.299 §6.5.3: "When zero quota has been granted by
+				// the OCS, the termination action shall be enforced at the
+				// reception of the CCA message" — TERMINATE, or (TS 23.203
+				// §6.1.8) this SMF's default termination action, which is
+				// the same: no service.
+				p.Log.Warn(p.LogPrefix+": Gy CCR-I granted no quota, rejecting (termination action)", "imsi", p.IMSI, "apn", p.APNName, "final_unit", gyFinal != nil)
+				terminateGx(p.Log, p.GxClient, gxSessionID)
+				terminateGy(p.Log, p.GyClient, gySessionID)
+				return nil, fail(ie.CauseRequestRejected, "gy CCR-I granted no quota")
 			}
 		}
 	}
@@ -207,17 +330,22 @@ func Establish(ctx context.Context, p Params) (*Result, error) {
 	provisioned, err := p.Provisioner.Provision(ctx, dataplane.SessionRef{
 		IMSI: p.IMSI, EBI: p.EBI, UEIP: p.UEIP, UEIPv6: p.UEIPv6, SGWUplinkFTEID: p.UplinkFTEID,
 		NetworkInstance: p.NetworkInstance, QoS: sessQoS,
-		Charging:         dataplane.SessionCharging{Enabled: p.ChargingEnabled, InitialVolumeQuotaBytes: quotaBytes},
+		Charging: dataplane.SessionCharging{
+			Enabled: p.ChargingEnabled, InitialVolumeQuotaBytes: quotaBytes,
+			Online: gySessionID != "", QuotaAction: quotaAction,
+		},
 		HeaderEnrichment: sessHE,
 	})
 	if err != nil {
 		p.Log.Error(p.LogPrefix+": dataplane provisioning failed", "imsi", p.IMSI, "error", err)
-		terminateGx(ctx, p.GxClient, gxSessionID)
-		terminateGy(ctx, p.GyClient, gySessionID)
+		terminateGx(p.Log, p.GxClient, gxSessionID)
+		terminateGy(p.Log, p.GyClient, gySessionID)
 		return nil, fail(ie.CauseSystemFailure, "dataplane provisioning failed")
 	}
 
-	return &Result{Provisioned: provisioned, SessQoS: sessQoS, GxSessionID: gxSessionID, GxRules: gxRules, GySessionID: gySessionID}, nil
+	return &Result{Provisioned: provisioned, SessQoS: sessQoS, GxSessionID: gxSessionID, GxRules: gxRules, GySessionID: gySessionID,
+		GyFinalUnit: gyFinal, GyValidity: gyValidity, GyRestrictNow: restrictNow,
+		FallbackDedicatedBearer: fallbackDedicatedBearer, APNAMBR: apnAMBR, APNAMBRByPCRF: byPCRF}, nil
 }
 
 // TerminateOnPutFailure rolls back a successful Establish (Gx/Gy CCR-T,
@@ -226,25 +354,33 @@ func Establish(ctx context.Context, p Params) (*Result, error) {
 // internal/smf/gtpc.handleCreateSession (via the merged Handler)'s original inline rollback on this
 // same "should be unreachable, C8 already evicted any collision" path.
 func TerminateOnPutFailure(ctx context.Context, p Params, r *Result) {
-	p.Provisioner.Release(ctx, dataplane.SessionRef{IMSI: p.IMSI, EBI: p.EBI}, r.Provisioned)
-	terminateGx(ctx, p.GxClient, r.GxSessionID)
-	terminateGy(ctx, p.GyClient, r.GySessionID)
+	// Audit M-4: in the background; the reject does not wait for it.
+	panicguard.Go(p.Log, "attach roll-back", func() {
+		p.Provisioner.Release(context.Background(), dataplane.SessionRef{IMSI: p.IMSI, EBI: p.EBI}, r.Provisioned)
+	})
+	terminateGx(p.Log, p.GxClient, r.GxSessionID)
+	terminateGy(p.Log, p.GyClient, r.GySessionID)
 }
 
-func terminateGx(ctx context.Context, c *gx.Client, sessionID string) {
+// terminateGx/terminateGy roll back a credit-control or IP-CAN session
+// opened by a failed attach. Audit M-4: they run in the background — the
+// Create Session reject does not depend on their answers, and a slow PCRF
+// or OCS must not hold it up (TS 23.401 §5.3.8.2.1 likewise has the PDN GW
+// answer before the PCRF termination).
+func terminateGx(log *slog.Logger, c *gx.Client, sessionID string) {
 	if sessionID != "" && c != nil {
-		c.SendCCRT(ctx, sessionID)
+		panicguard.Go(log, "Gx CCR-T roll-back", func() { c.SendCCRT(context.Background(), sessionID) })
 	}
 }
 
-func terminateGy(ctx context.Context, c *gy.Client, sessionID string) {
+func terminateGy(log *slog.Logger, c *gy.Client, sessionID string) {
 	if sessionID != "" && c != nil {
 		// ccRequestNumber=1, usedTotalOctets=0: this rollback path fires
 		// when a Gy session was just established (CCR-I succeeded) but a
 		// later step in this same Establish call failed before any real
 		// usage occurred — unchanged from internal/smf/gtpc's original
 		// inline call site's literal argument values.
-		c.SendCCRT(ctx, sessionID, 1, 0)
+		panicguard.Go(log, "Gy CCR-T roll-back", func() { c.SendCCRT(context.Background(), sessionID, 1, 0) })
 	}
 }
 

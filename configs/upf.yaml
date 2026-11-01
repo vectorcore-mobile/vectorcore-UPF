@@ -7,6 +7,12 @@ pfcp:
   # Node ID / F-SEID / F-TEID address advertised to the SMF. Also the
   # S5/S8-U GTP-U address once the XDP/eBPF dataplane exists (Phase 4).
   node_ip: "127.0.0.2"
+  # Heartbeat Requests from this UPF to each associated SMF (TS 23.007
+  # §17.1A.3). An SMF silent for cp_unreachable_seconds loses its sessions
+  # and association here.
+  heartbeat:
+    interval_seconds: 10
+    cp_unreachable_seconds: 60
 
 # XDP/eBPF dataplane (Stage A Phase 4, internal/dataplane/bpf + ebpf/xdp_upf_gtpu.c).
 dataplane:
@@ -32,6 +38,10 @@ dataplane:
   # "punt" (XDP_PASS to the normal kernel stack) or "drop" for an uplink
   # G-PDU whose TEID has no installed rule.
   unknown_teid: "punt"
+  # No GTP-U Error Indication for an unknown TEID for this long after
+  # start-up, so the SMF can restore its sessions first (TS 23.007
+  # §17.1b.1). 0 sends them from the start.
+  error_indication_holdoff_seconds: 60
   map_max_entries: 65536
   # Set to false to run the PFCP control plane without a working
   # dataplane — some environments cannot load BPF programs at all (this
@@ -54,15 +64,10 @@ metrics:
 shutdown:
   timeout_seconds: 5
 
-# AF_XDP header-enrichment runtime (Stage F Phase 14b, internal/upf/
-# enrichrunner). Disabled by default. loopback_veth_local/_peer name a
-# pre-provisioned veth pair (this component does not create one itself);
-# the peer end must already have this UPF's XDP program attached, so
-# re-injected enriched frames get identical FIB/DSCP/counter treatment to
-# any other uplink flow.
+# Header-enrichment runtime (internal/upf/enrichrunner). Disabled by
+# default. No interface/queue/veth config: the proxy round trip uses BPF
+# ring buffers and BPF_PROG_RUN live-frame re-injection through the
+# already-configured S5/S8-U interface (dataplane.s5u_ifname above) —
+# requires dataplane.attach_on_start: true.
 enrichment:
   enabled: false
-  access_interface: "eth0"
-  queue_id: 0
-  loopback_veth_local: "enrich0"
-  loopback_veth_peer: "enrich0-peer"

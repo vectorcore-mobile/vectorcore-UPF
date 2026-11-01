@@ -14,12 +14,11 @@ import (
 )
 
 type XdpUpfGtpuUpfConfig struct {
-	_                     structs.HostLayout
-	UnknownTeidDrop       uint8
-	DscpEnabled           uint8
-	DscpValue             uint8
-	Pad                   uint8
-	EnrichLoopbackIfindex uint32
+	_               structs.HostLayout
+	UnknownTeidDrop uint8
+	DscpEnabled     uint8
+	DscpValue       uint8
+	Pad             uint8
 }
 
 type XdpUpfGtpuUpfDl6Key struct {
@@ -46,21 +45,65 @@ type XdpUpfGtpuUpfDlValue struct {
 	SgwIp     uint32
 	LocalIp   uint32
 	CounterId uint32
-	_         [4]byte
 	Qer       struct {
 		_           structs.HostLayout
 		GateOpen    uint8
 		DscpEnabled uint8
 		DscpValue   uint8
 		Pad         uint8
-		MbrKbps     uint32
-		TbTokens    uint64
-		TbLastNs    uint64
+		QerSlot     [2]uint32
 	}
 	InnerDscpEnabled uint8
 	InnerDscpValue   uint8
 	Pad2             [2]uint8
-	_                [4]byte
+	FilterSet        uint32
+	N_filters        uint32
+}
+
+type XdpUpfGtpuUpfFilter struct {
+	_         structs.HostLayout
+	Family    uint8
+	PrefixLen uint8
+	Proto     uint8
+	Action    uint8
+	RportLo   uint16
+	RportHi   uint16
+	LportLo   uint16
+	LportHi   uint16
+	Raddr     [16]uint8
+	CounterId uint32
+	TeidBe    uint32
+	PeerIp    uint32
+	Qer       struct {
+		_           structs.HostLayout
+		GateOpen    uint8
+		DscpEnabled uint8
+		DscpValue   uint8
+		Pad         uint8
+		QerSlot     [2]uint32
+	}
+}
+
+type XdpUpfGtpuUpfFilterKey struct {
+	_     structs.HostLayout
+	SetId uint32
+	Idx   uint32
+}
+
+type XdpUpfGtpuUpfNeighReq struct {
+	_       structs.HostLayout
+	Ifindex uint32
+	Family  uint8
+	Pad     [3]uint8
+	Addr    [16]uint8
+}
+
+type XdpUpfGtpuUpfQerBucket struct {
+	_        structs.HostLayout
+	MbrKbps  uint32
+	Pad      uint32
+	TbTokens uint64
+	TbLastNs uint64
 }
 
 type XdpUpfGtpuUpfRuleStats struct {
@@ -83,17 +126,16 @@ type XdpUpfGtpuUpfUlValue struct {
 	UeIp      uint32
 	UeIp6     [16]uint8
 	CounterId uint32
-	_         [4]byte
 	Qer       struct {
 		_           structs.HostLayout
 		GateOpen    uint8
 		DscpEnabled uint8
 		DscpValue   uint8
 		Pad         uint8
-		MbrKbps     uint32
-		TbTokens    uint64
-		TbLastNs    uint64
+		QerSlot     [2]uint32
 	}
+	FilterSet uint32
+	N_filters uint32
 }
 
 // LoadXdpUpfGtpu returns the embedded CollectionSpec for XdpUpfGtpu.
@@ -138,6 +180,7 @@ type XdpUpfGtpuSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type XdpUpfGtpuProgramSpecs struct {
+	XdpReinjectTx  *ebpf.ProgramSpec `ebpf:"xdp_reinject_tx"`
 	XdpUpfGtpuFunc *ebpf.ProgramSpec `ebpf:"xdp_upf_gtpu_func"`
 }
 
@@ -145,12 +188,19 @@ type XdpUpfGtpuProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type XdpUpfGtpuMapSpecs struct {
-	UpfConfigMap     *ebpf.MapSpec `ebpf:"upf_config_map"`
-	UpfDl6Map        *ebpf.MapSpec `ebpf:"upf_dl6_map"`
-	UpfDlMap         *ebpf.MapSpec `ebpf:"upf_dl_map"`
-	UpfEnrichXsksMap *ebpf.MapSpec `ebpf:"upf_enrich_xsks_map"`
-	UpfRuleStats     *ebpf.MapSpec `ebpf:"upf_rule_stats"`
-	UpfUlMap         *ebpf.MapSpec `ebpf:"upf_ul_map"`
+	UpfConfigMap  *ebpf.MapSpec `ebpf:"upf_config_map"`
+	UpfDl6Map     *ebpf.MapSpec `ebpf:"upf_dl6_map"`
+	UpfDlMap      *ebpf.MapSpec `ebpf:"upf_dl_map"`
+	UpfEnrichDlRb *ebpf.MapSpec `ebpf:"upf_enrich_dl_rb"`
+	UpfEnrichUlRb *ebpf.MapSpec `ebpf:"upf_enrich_ul_rb"`
+	UpfFilterMap  *ebpf.MapSpec `ebpf:"upf_filter_map"`
+	UpfNeighLast  *ebpf.MapSpec `ebpf:"upf_neigh_last"`
+	UpfNeighRb    *ebpf.MapSpec `ebpf:"upf_neigh_rb"`
+	UpfQerMap     *ebpf.MapSpec `ebpf:"upf_qer_map"`
+	UpfRedirectRb *ebpf.MapSpec `ebpf:"upf_redirect_rb"`
+	UpfRuleStats  *ebpf.MapSpec `ebpf:"upf_rule_stats"`
+	UpfTeidRb     *ebpf.MapSpec `ebpf:"upf_teid_rb"`
+	UpfUlMap      *ebpf.MapSpec `ebpf:"upf_ul_map"`
 }
 
 // XdpUpfGtpuVariableSpecs contains global variables before they are loaded into the kernel.
@@ -179,12 +229,19 @@ func (o *XdpUpfGtpuObjects) Close() error {
 //
 // It can be passed to LoadXdpUpfGtpuObjects or ebpf.CollectionSpec.LoadAndAssign.
 type XdpUpfGtpuMaps struct {
-	UpfConfigMap     *ebpf.Map `ebpf:"upf_config_map"`
-	UpfDl6Map        *ebpf.Map `ebpf:"upf_dl6_map"`
-	UpfDlMap         *ebpf.Map `ebpf:"upf_dl_map"`
-	UpfEnrichXsksMap *ebpf.Map `ebpf:"upf_enrich_xsks_map"`
-	UpfRuleStats     *ebpf.Map `ebpf:"upf_rule_stats"`
-	UpfUlMap         *ebpf.Map `ebpf:"upf_ul_map"`
+	UpfConfigMap  *ebpf.Map `ebpf:"upf_config_map"`
+	UpfDl6Map     *ebpf.Map `ebpf:"upf_dl6_map"`
+	UpfDlMap      *ebpf.Map `ebpf:"upf_dl_map"`
+	UpfEnrichDlRb *ebpf.Map `ebpf:"upf_enrich_dl_rb"`
+	UpfEnrichUlRb *ebpf.Map `ebpf:"upf_enrich_ul_rb"`
+	UpfFilterMap  *ebpf.Map `ebpf:"upf_filter_map"`
+	UpfNeighLast  *ebpf.Map `ebpf:"upf_neigh_last"`
+	UpfNeighRb    *ebpf.Map `ebpf:"upf_neigh_rb"`
+	UpfQerMap     *ebpf.Map `ebpf:"upf_qer_map"`
+	UpfRedirectRb *ebpf.Map `ebpf:"upf_redirect_rb"`
+	UpfRuleStats  *ebpf.Map `ebpf:"upf_rule_stats"`
+	UpfTeidRb     *ebpf.Map `ebpf:"upf_teid_rb"`
+	UpfUlMap      *ebpf.Map `ebpf:"upf_ul_map"`
 }
 
 func (m *XdpUpfGtpuMaps) Close() error {
@@ -192,8 +249,15 @@ func (m *XdpUpfGtpuMaps) Close() error {
 		m.UpfConfigMap,
 		m.UpfDl6Map,
 		m.UpfDlMap,
-		m.UpfEnrichXsksMap,
+		m.UpfEnrichDlRb,
+		m.UpfEnrichUlRb,
+		m.UpfFilterMap,
+		m.UpfNeighLast,
+		m.UpfNeighRb,
+		m.UpfQerMap,
+		m.UpfRedirectRb,
 		m.UpfRuleStats,
+		m.UpfTeidRb,
 		m.UpfUlMap,
 	)
 }
@@ -208,11 +272,13 @@ type XdpUpfGtpuVariables struct {
 //
 // It can be passed to LoadXdpUpfGtpuObjects or ebpf.CollectionSpec.LoadAndAssign.
 type XdpUpfGtpuPrograms struct {
+	XdpReinjectTx  *ebpf.Program `ebpf:"xdp_reinject_tx"`
 	XdpUpfGtpuFunc *ebpf.Program `ebpf:"xdp_upf_gtpu_func"`
 }
 
 func (p *XdpUpfGtpuPrograms) Close() error {
 	return _XdpUpfGtpuClose(
+		p.XdpReinjectTx,
 		p.XdpUpfGtpuFunc,
 	)
 }

@@ -31,8 +31,9 @@ type StatsReader interface {
 	ReadStats(counterID uint32) (packets, bytes uint64, ok bool)
 }
 
-// RuleCounterID computes the same counter ID the dataplane compiler used
-// to install a PDR's stats entry — implemented by bpf.RuleCounterID.
+// RuleCounterIDFunc returns the counter ID the dataplane compiler
+// allocated for a PDR's stats entry (0 if none) — implemented by
+// bpf.Compiler.CounterID.
 // Passed in (rather than importing internal/dataplane/bpf directly) so
 // this package has no compile-time dependency on BPF specifics, matching
 // pfcpserver.DataplaneCompiler's own seam-in-the-consumer-package pattern.

@@ -3,6 +3,7 @@ package main
 import (
 	"flag"
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -18,9 +19,9 @@ import (
 	"vectorcore-upf/internal/diameter/peer"
 	"vectorcore-upf/internal/gtpv2/tft"
 	"vectorcore-upf/internal/gtpv2/transport"
+	"vectorcore-upf/internal/ipfilter"
 	"vectorcore-upf/internal/log"
 	"vectorcore-upf/internal/metrics"
-	"vectorcore-upf/internal/pfcp/ie"
 	"vectorcore-upf/internal/smf/dataplane"
 	"vectorcore-upf/internal/smf/gtpc"
 	"vectorcore-upf/internal/smf/gx"
@@ -112,7 +113,7 @@ func main() {
 
 	// Recovery counter persistence per TS 29.274 Rel-15 §7.1.1/§7.1.2: the
 	// counter must increment on each restart so peers detect context loss.
-	stateDir := cfg.SMF.StateDir
+	stateDir := cfg.SMF.RecoveryStateDir
 	if stateDir == "" {
 		stateDir = "/var/lib/vectorcore-upf"
 	}
@@ -124,9 +125,20 @@ func main() {
 		rc = recovery.New(0)
 	}
 
-	controlIP, err := netip.ParseAddr(cfg.SMF.ControlPlaneIP)
+	// The control-plane IP advertised in Sender F-TEID IEs (TS 29.274
+	// §8.22) is the same IP this process binds to for GTPv2-C
+	// (gtpc.s5c.listen) — there is no separate config field any more.
+	// validate() already rejects a wildcard/malformed listen host, so
+	// this parse is expected to always succeed; still checked rather than
+	// assumed.
+	listenHost, _, err := net.SplitHostPort(cfg.GTPC.S5C.Listen)
 	if err != nil {
-		logger.Error("SMF: invalid smf.control_plane_ip", "value", cfg.SMF.ControlPlaneIP, "error", err)
+		logger.Error("SMF: invalid gtpc.s5c.listen", "value", cfg.GTPC.S5C.Listen, "error", err)
+		os.Exit(1)
+	}
+	controlIP, err := netip.ParseAddr(listenHost)
+	if err != nil {
+		logger.Error("SMF: invalid gtpc.s5c.listen host", "value", cfg.GTPC.S5C.Listen, "error", err)
 		os.Exit(1)
 	}
 
@@ -137,6 +149,19 @@ func main() {
 	// therefore the same *ippool.Pool instance per APN, which is what
 	// prevents any two access types from ever double-allocating the same
 	// UE IPv4 address to two different sessions.
+	// local_policy: resolved once, up front, into internal/smf/policy's
+	// runtime shape — each APN below looks itself up by name via
+	// fallback_local_policy (config validation already guarantees any
+	// non-empty reference resolves to a real entry here).
+	localPolicies := make(map[string]*policy.FallbackPolicy, len(cfg.LocalPolicy))
+	for name, lp := range cfg.LocalPolicy {
+		fp := &policy.FallbackPolicy{AMBR: policy.AMBR{UL: lp.AMBRKbpsUL, DL: lp.AMBRKbpsDL}}
+		if db := lp.DedicatedBearer; db.QCI != 0 {
+			fp.DedicatedBearer = dedicatedBearerRuleFromConfig(db)
+		}
+		localPolicies[name] = fp
+	}
+
 	apns := make(map[string]*gtpc.APN, len(cfg.APNs))
 	for _, a := range cfg.APNs {
 		pool, err := ippool.New(a.IPv4Pool)
@@ -174,16 +199,17 @@ func main() {
 		for _, p := range a.PCSCFv6 {
 			pcscfV6 = append(pcscfV6, netip.MustParseAddr(p))
 		}
-		// Stage B Phase 7: this APN's static local PCEF policy
-		// (internal/smf/policy) — an operator config lookup, not a PCRF.
-		dscpByQCI := make(map[uint8]uint8, len(a.PCC.DSCPByQCI))
-		for qci, dscp := range a.PCC.DSCPByQCI {
+		// Stage B Phase 7 (restructured after further design discussion —
+		// see internal/smf/policy.Rule's and .FallbackPolicy's doc
+		// comments): this APN's always-on local marking/enrichment config.
+		// AMBR/DedicatedBearer are no longer part of this — they only ever
+		// come from a named local_policy entry, resolved below, and only
+		// take effect on Gx CCR-I failure.
+		dscpByQCI := make(map[uint8]uint8, len(a.DSCPByQCI))
+		for qci, dscp := range a.DSCPByQCI {
 			dscpByQCI[qci] = uint8(dscp)
 		}
-		rule := policy.Rule{
-			AMBR:      policy.AMBR{UL: a.PCC.AMBRKbpsUL, DL: a.PCC.AMBRKbpsDL},
-			DSCPByQCI: dscpByQCI,
-		}
+		rule := policy.Rule{DSCPByQCI: dscpByQCI}
 		// Stage F Phase 14: this APN's static header-enrichment rule, if
 		// configured. Source attribute is validated to be exactly "msisdn"
 		// in internal/config/smf.validate() — the only implemented value.
@@ -194,53 +220,35 @@ func main() {
 				SourceAttribute: policy.SourceAttributeMSISDN,
 			}
 		}
-		// Stage B Phase 8: this APN's static dedicated-bearer trigger, if
-		// configured (QCI==0 sentinel means none — see
-		// DedicatedBearerConfig's doc comment).
-		if db := a.PCC.DedicatedBearer; db.QCI != 0 {
-			direction := tft.DirectionBidirection
-			switch db.FilterDirection {
-			case "downlink":
-				direction = tft.DirectionDownlink
-			case "uplink":
-				direction = tft.DirectionUplink
-			}
-			rule.DedicatedBearer = &policy.DedicatedBearerRule{
-				QCI: db.QCI,
-				PCI: db.PreemptionCapabilityBit, PVI: db.PreemptionVulnerabilityBit, PL: db.PriorityLevel,
-				GBRULKbps: db.GBRKbpsUL, GBRDLKbps: db.GBRKbpsDL,
-				MBRULKbps: db.MBRKbpsUL, MBRDLKbps: db.MBRKbpsDL,
-				HasProtocol: db.FilterProtocol != 0, Protocol: db.FilterProtocol,
-				HasRemotePort: db.FilterRemotePort != 0, RemotePort: db.FilterRemotePort,
-				Direction: direction,
+		// fallback_local_policy: nil unless this APN opted into a named
+		// local_policy entry (config validation already guarantees the
+		// name resolves to a real entry in localPolicies).
+		var fallbackPolicy *policy.FallbackPolicy
+		if a.FallbackLocalPolicy != "" {
+			fallbackPolicy = localPolicies[a.FallbackLocalPolicy]
+		}
+		// Audit C-4: already validated by config.validate().
+		var allow []ipfilter.Rule
+		for _, r := range a.Charging.FinalUnitAllowFilters {
+			if rule, err := ipfilter.Parse(r); err == nil {
+				allow = append(allow, rule)
 			}
 		}
 		apns[a.Name] = &gtpc.APN{
 			Name: a.Name, Pool: pool, NetworkInstance: a.NetworkInstanceOrName(),
 			DNS: dns, MTU: uint16(a.MTU), PCSCF: pcscf, S6bIMSAuth: a.S6bIMSAuth,
-			PCC:                     rule,
+			Policy:                  rule,
+			FallbackPolicy:          fallbackPolicy,
 			ChargingEnabled:         a.Charging.Enabled,
 			InitialVolumeQuotaBytes: a.Charging.InitialVolumeQuotaBytes,
 			ChargingRadiusEnabled:   a.Charging.RadiusEnabled,
+			FinalUnitAllowFilters:   allow,
 			Pool6:                   pool6, DNSv6: dnsV6, PCSCFv6: pcscfV6,
 		}
 	}
 
-	// gtpcHandler/gyClient are declared here (var, not :=) and assigned
-	// later — the PFCP ReportHandler closure below is registered before
-	// either exists (it must be, per rule C9: before pfcpClient.Serve's
-	// goroutine starts, a few lines down), but Go's memory model
-	// guarantees every statement in main()'s single goroutine — including
-	// the later assignments to these two variables — happens-before the
-	// `go` statements that start the goroutines which could ever actually
-	// invoke this closure (pfcpClient.Serve, gtpcConn.Serve). Declaring
-	// them as plain fields the closure captures by reference, rather than
-	// reordering the whole construction sequence, keeps this correct
-	// without introducing an unsynchronized read/write on
-	// pfcpclient.Client's own reportHandler field (see SetReportHandler's
-	// doc comment: it is not mutex-guarded, unlike SetGxClient/
-	// SetGyClient/SetConn, so it must only ever be called once, before
-	// Serve starts, not reassigned later).
+	// Declared ahead of the PFCP client because they are assigned further
+	// down, once the Diameter/RADIUS clients exist.
 	var gtpcHandler *gtpc.Handler
 	var gyClient *gy.Client
 	var radiusClient *radius.Client
@@ -252,86 +260,6 @@ func main() {
 		logger.Error("PFCP client failed to start", "error", err)
 		os.Exit(1)
 	}
-	// Stage C Phase 10b: the UPF's Session Report Request (Volume Quota
-	// exhausted, Stage C Phase 10) lands here and now drives Gy end to
-	// end: report the usage via CCR-U, and if the OCS grants a new quota,
-	// push it to the UPF via a PFCP Update URR (internal/smf/pfcpclient.
-	// Client.UpdateURR). gtpcHandler/gyClient are read here via the
-	// closure-captured variables declared above — both are guaranteed
-	// assigned (or still nil, if Gy is disabled) by the time this can
-	// ever actually run, per that declaration's own doc comment.
-	pfcpClient.SetReportHandler(func(cpSEID uint64, usageReports []*ie.IE) {
-		if gtpcHandler == nil {
-			return
-		}
-		sess, ok := gtpcHandler.Sessions().GetByCPSEID(cpSEID)
-		if !ok {
-			logger.Warn("PFCP: Usage Report for unrecognized CP SEID", "cp_seid", cpSEID)
-			return
-		}
-		for _, ur := range usageReports {
-			children, err := ur.Children()
-			if err != nil {
-				logger.Warn("PFCP: Usage Report malformed", "cp_seid", cpSEID, "imsi", sess.IMSI, "error", err)
-				continue
-			}
-			var urrID uint32
-			var totalBytes uint64
-			if idIE := ie.Find(children, ie.TypeURRID); idIE != nil {
-				urrID, _ = idIE.URRIDValue()
-			}
-			if vmIE := ie.Find(children, ie.TypeVolumeMeasurement); vmIE != nil {
-				if vol, err := vmIE.VolumeMeasurementValue(); err == nil {
-					totalBytes = vol.Total
-				}
-			}
-			logger.Info("PFCP: Usage Report received (Volume Quota exhausted)",
-				"cp_seid", cpSEID, "imsi", sess.IMSI, "urr_id", urrID, "total_bytes", totalBytes)
-
-			// Stage C Phase 10c: RADIUS Interim-Update, independent of Gy —
-			// gated by the APN's own RadiusEnabled (see
-			// s5c.APN.ChargingRadiusEnabled's doc comment), not by whether
-			// Gy also happens to be enabled/succeeded for this session.
-			if radiusClient != nil {
-				if apn, ok := apns[sess.APN]; ok && apn.ChargingRadiusEnabled {
-					if err := radiusClient.SendInterimUpdate(context.Background(), radius.AccountingParams{
-						ChargingID: sess.ChargingID, IMSI: sess.IMSI, APN: sess.APN, UEIP: sess.UEIP,
-					}); err != nil {
-						logger.Warn("RADIUS: Accounting-Interim-Update failed", "imsi", sess.IMSI, "error", err)
-					}
-				}
-			}
-
-			if gyClient == nil || sess.GySessionID == "" {
-				// Gy disabled, or this session's CCR-I failed and used
-				// the "static" fallback — nothing to report/renew.
-				continue
-			}
-			requestedNext := totalBytes // default: ask for another chunk the same size as what was just used
-			if apn, ok := apns[sess.APN]; ok && apn.InitialVolumeQuotaBytes > 0 {
-				requestedNext = apn.InitialVolumeQuotaBytes
-			}
-			reqNum := sess.GyCCRequestNumber
-			sess.GyCCRequestNumber++
-			ccaRes, ccErr := gyClient.SendCCRU(context.Background(), gy.CCRUParams{
-				GySessionID: sess.GySessionID, CCRequestNumber: reqNum,
-				UsedTotalOctets: totalBytes, RequestedTotalOctets: requestedNext,
-			})
-			if ccErr != nil || ccaRes.ResultCode != 2001 {
-				logger.Warn("Gy: CCR-U failed, URR quota not renewed on the UPF", "imsi", sess.IMSI, "urr_id", urrID, "error", ccErr)
-				continue
-			}
-			sess.GyLastReportedUsageBytes = totalBytes
-			if !ccaRes.HasGrant {
-				logger.Warn("Gy: CCA-U carried no Granted-Service-Unit, URR quota not renewed", "imsi", sess.IMSI, "urr_id", urrID)
-				continue
-			}
-			updateURR := ie.NewUpdateURR(ie.NewURRID(urrID), ie.NewVolumeQuota(ie.Volume{HasTotal: true, Total: ccaRes.GrantedTotalOctets}))
-			if err := pfcpClient.UpdateURR(context.Background(), sess.UPFProvisioned.SEID, updateURR); err != nil {
-				logger.Warn("PFCP: UpdateURR failed after Gy grant", "imsi", sess.IMSI, "urr_id", urrID, "error", err)
-			}
-		}
-	})
 	// C9: Serve loop must be running before any outbound Send() calls
 	// (Associate/Heartbeat/EstablishSession/DeleteSession) can receive a
 	// response.
@@ -348,7 +276,6 @@ func main() {
 		// not be up yet at SMF startup.
 		logger.Warn("PFCP: initial Association Setup failed; will retry on heartbeat", "upf", cfg.PFCP.UPFAddr, "error", err)
 	}
-	go pfcpClient.RunHeartbeat(ctx, time.Duration(cfg.PFCP.Heartbeat.IntervalSeconds)*time.Second)
 	dp := dataplane.NewPFCPProvisioner(pfcpClient)
 
 	// GTPv2-C access front-end — one shared listener serving S5/S8-C (the
@@ -366,8 +293,8 @@ func main() {
 		logger.Error("GTPv2-C listener failed to start", "error", err)
 		os.Exit(1)
 	}
-	if cfg.QoS.OuterMarking.GTPC.Enabled {
-		if err := gtpcConn.SetDSCP(uint8(cfg.QoS.OuterMarking.GTPC.DSCP)); err != nil {
+	if cfg.GTPC.QoS.OuterMarking.GTPC.Enabled {
+		if err := gtpcConn.SetDSCP(uint8(cfg.GTPC.QoS.OuterMarking.GTPC.DSCP)); err != nil {
 			logger.Error("GTPv2-C QoS outer marking failed", "error", err)
 			os.Exit(1)
 		}
@@ -435,6 +362,11 @@ func main() {
 	// conn by the time any real RAR can arrive — see Handler.SetConn's
 	// doc comment for why that ordering is safe.
 	gtpcHandler.SetConn(gtpcConn)
+	// The UPF's Session Report Requests (URR usage reports) drive Gy
+	// CCR-U and quota re-arming — see gtpc.Handler.HandleUsageReports.
+	// Installed now the handler exists; pfcpclient stores it atomically,
+	// so the already-running Serve loop picks it up safely.
+	pfcpClient.SetReportHandler(gtpcHandler.HandleUsageReports)
 
 	var gxClient *gx.Client
 	if cfg.Gx.Enabled {
@@ -445,9 +377,10 @@ func main() {
 		// unconditionally below; every CCR-I sent before the Manager's
 		// peer reaches Ready fails with "no Diameter peer available" from
 		// gx.Client.roundTrip's SelectPeer call, which already flows into
-		// the exact same ccErr != nil / gx.fallback branch in
-		// gtpc.Handler.handleCreateSession as any other Gx failure — no
-		// change needed there. Diameter peer bind_addr is never set here
+		// the exact same ccErr != nil branch in
+		// gtpc.Handler.handleCreateSession as any other Gx failure (always
+		// reject — no fallback) — no change needed there. Diameter peer
+		// bind_addr is never set here
 		// (see internal/smf/gx's package doc comment: the hard PCEF-only
 		// scope boundary is enforced both here and in
 		// internal/config/smf.Config.validate()).
@@ -459,7 +392,7 @@ func main() {
 			logger.Error("Gx: failed to construct Diameter client", "error", err)
 			os.Exit(1)
 		}
-		gtpcHandler.SetGxClient(gxClient, cfg.Gx.Fallback)
+		gtpcHandler.SetGxClient(gxClient)
 		logger.Info("Gx: Diameter application registered", "peers", len(cfg.Diameter.Peers))
 	}
 	if cfg.Gy.Enabled {
@@ -477,6 +410,16 @@ func main() {
 			os.Exit(1)
 		}
 		gtpcHandler.SetGyClient(gyClient, cfg.Gy.Fallback)
+		// Audit C-4: Filter-Id lists and the default Validity-Time.
+		filterLists := make(map[string][]ipfilter.Rule, len(cfg.Gy.FilterLists))
+		for name, rules := range cfg.Gy.FilterLists {
+			for _, r := range rules {
+				if rule, err := ipfilter.Parse(r); err == nil {
+					filterLists[name] = append(filterLists[name], rule)
+				}
+			}
+		}
+		gtpcHandler.SetFinalUnitConfig(gtpc.FinalUnitConfig{FilterLists: filterLists, DefaultValidity: cfg.Gy.FinalUnitValidity()})
 		logger.Info("Gy: Diameter application registered", "peers", len(cfg.Diameter.Peers))
 	}
 	if diameterManager != nil {
@@ -516,6 +459,17 @@ func main() {
 			logger.Error("GTPv2-C serve error", "error", err)
 		}
 	}()
+	// Audit H-1: restart and path-failure recovery. The heartbeat loop
+	// starts only now, once the handler that releases lost sessions
+	// exists and gtpcConn can carry its Delete Bearer Requests.
+	pfcpClient.SetSessionsLostHandler(gtpcHandler.ReleaseAllUPFSessionsLost)
+	go pfcpClient.RunHeartbeat(ctx, time.Duration(cfg.PFCP.Heartbeat.IntervalSeconds)*time.Second, time.Duration(cfg.PFCP.Heartbeat.MaxPathFailureSeconds)*time.Second)
+	// Audit M-8: retry PFCP Session Deletions the UPF did not confirm, on
+	// the heartbeat interval (a local choice).
+	go dp.RunPendingDeletions(ctx, time.Duration(cfg.PFCP.Heartbeat.IntervalSeconds)*time.Second)
+	if pm := cfg.GTPC.PathManagement; pm.Enabled {
+		go gtpcHandler.RunPathManagement(ctx, time.Duration(pm.EchoIntervalSeconds)*time.Second, time.Duration(pm.MaxPathFailureSeconds)*time.Second)
+	}
 
 	logger.Info("VectorCore SMF ready",
 		"api", cfg.API.Listen,
@@ -541,6 +495,28 @@ func main() {
 	waitComponent(logger, "metrics", shutdownTimeout, metricsSrv.Stop)
 
 	logger.Info("VectorCore SMF stopped")
+}
+
+// dedicatedBearerRuleFromConfig builds a policy.DedicatedBearerRule from
+// one local_policy entry's dedicated_bearer config. Caller must already
+// have checked db.QCI != 0 (see DedicatedBearerConfig's doc comment).
+func dedicatedBearerRuleFromConfig(db smfconfig.DedicatedBearerConfig) *policy.DedicatedBearerRule {
+	direction := tft.DirectionBidirection
+	switch db.FilterDirection {
+	case "downlink":
+		direction = tft.DirectionDownlink
+	case "uplink":
+		direction = tft.DirectionUplink
+	}
+	return &policy.DedicatedBearerRule{
+		QCI: db.QCI,
+		PCI: db.PreemptionCapabilityBit, PVI: db.PreemptionVulnerabilityBit, PL: db.PriorityLevel,
+		GBRULKbps: db.GBRKbpsUL, GBRDLKbps: db.GBRKbpsDL,
+		MBRULKbps: db.MBRKbpsUL, MBRDLKbps: db.MBRKbpsDL,
+		HasProtocol: db.FilterProtocol != 0, Protocol: db.FilterProtocol,
+		HasRemotePort: db.FilterRemotePort != 0, RemotePort: db.FilterRemotePort,
+		Direction: direction,
+	}
 }
 
 func waitComponent(logger *log.Logger, component string, timeout time.Duration, stop func() error) {

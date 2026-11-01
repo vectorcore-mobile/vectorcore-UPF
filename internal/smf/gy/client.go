@@ -136,6 +136,53 @@ type CCAResult struct {
 	ResultCode         uint32
 	HasGrant           bool
 	GrantedTotalOctets uint64
+	// ValidityTime (audit C-4) is the MSCC's Validity-Time, 0 if absent.
+	// RFC 4006 §8.33: "The value field of the Validity-Time AVP is given
+	// in seconds."
+	ValidityTime time.Duration
+	// FinalUnit (audit C-4) is the MSCC's Final-Unit-Indication, nil if
+	// absent. TS 32.299's CCA profile carries it in the MSCC only
+	// (command level: "Not used in 3GPP, see
+	// Multiple-Services-Credit-Control").
+	FinalUnit *FinalUnit
+}
+
+// FinalUnitAction is RFC 4006 §8.35's Final-Unit-Action: "TERMINATE 0",
+// "REDIRECT 1", "RESTRICT_ACCESS 2".
+type FinalUnitAction uint32
+
+const (
+	FinalUnitTerminate      FinalUnitAction = 0
+	FinalUnitRedirect       FinalUnitAction = 1
+	FinalUnitRestrictAccess FinalUnitAction = 2
+)
+
+// Redirect-Address-Type values, RFC 4006 §8.38: "IPv4 Address 0", "IPv6
+// Address 1", "URL 2", "SIP URI 3".
+const (
+	RedirectAddressIPv4   = 0
+	RedirectAddressIPv6   = 1
+	RedirectAddressURL    = 2
+	RedirectAddressSIPURI = 3
+)
+
+// FinalUnit is a decoded Final-Unit-Indication (RFC 4006 §8.34):
+//
+//	Final-Unit-Indication ::= < AVP Header: 430 >
+//	                          { Final-Unit-Action }
+//	                         *[ Restriction-Filter-Rule ]
+//	                         *[ Filter-Id ]
+//	                          [ Redirect-Server ]
+type FinalUnit struct {
+	Action           FinalUnitAction
+	RestrictionRules []string // Restriction-Filter-Rule, IPFilterRule text
+	FilterIDs        []string // Filter-Id (RFC 7155 §4.4.7), names of locally configured filter lists
+	// HasRedirect/RedirectAddressType/RedirectAddress is the
+	// Redirect-Server (§8.37: "{ Redirect-Address-Type } {
+	// Redirect-Server-Address }").
+	HasRedirect         bool
+	RedirectAddressType uint32
+	RedirectAddress     string
 }
 
 // SendCCRI sends a CCR-I (RFC 4006 §5.6.2 pattern, CC-Request-Type=
@@ -179,23 +226,32 @@ type CCRUParams struct {
 	CCRequestNumber      uint32
 	UsedTotalOctets      uint64
 	RequestedTotalOctets uint64
+	// NoUsed and NoRequested (audit C-4) drop Used-Service-Unit or
+	// Requested-Service-Unit from the MSCC, for RFC 4006 §5.6.2's
+	// graceful-termination interrogations: once the final units are used
+	// "the credit-control client MUST NOT include any rating related AVP
+	// in the request" (NoRequested), and at Validity-Time expiry the
+	// request "does not include the Used-Service-Unit AVP, as there is no
+	// allotted quota to report" (NoUsed).
+	NoUsed, NoRequested bool
 }
 
 // SendCCRU sends a CCR-U (CC-Request-Type=UPDATE_REQUEST) reporting usage
 // and requesting a new quota.
 func (c *Client) SendCCRU(ctx context.Context, p CCRUParams) (*CCAResult, error) {
 	m := c.newCCR(p.GySessionID, ccRequestTypeUpdate, p.CCRequestNumber)
-	m.NewAVP(avp.MultipleServicesCreditControl, avp.Mbit, 0, &diam.GroupedAVP{
-		AVP: []*diam.AVP{
-			diam.NewAVP(avp.RatingGroup, avp.Mbit, 0, datatype.Unsigned32(ratingGroupDefault)),
-			diam.NewAVP(avp.UsedServiceUnit, avp.Mbit, 0, &diam.GroupedAVP{
-				AVP: []*diam.AVP{diam.NewAVP(avp.CCTotalOctets, avp.Mbit, 0, datatype.Unsigned64(p.UsedTotalOctets))},
-			}),
-			diam.NewAVP(avp.RequestedServiceUnit, avp.Mbit, 0, &diam.GroupedAVP{
-				AVP: []*diam.AVP{diam.NewAVP(avp.CCTotalOctets, avp.Mbit, 0, datatype.Unsigned64(p.RequestedTotalOctets))},
-			}),
-		},
-	})
+	mscc := []*diam.AVP{diam.NewAVP(avp.RatingGroup, avp.Mbit, 0, datatype.Unsigned32(ratingGroupDefault))}
+	if !p.NoUsed {
+		mscc = append(mscc, diam.NewAVP(avp.UsedServiceUnit, avp.Mbit, 0, &diam.GroupedAVP{
+			AVP: []*diam.AVP{diam.NewAVP(avp.CCTotalOctets, avp.Mbit, 0, datatype.Unsigned64(p.UsedTotalOctets))},
+		}))
+	}
+	if !p.NoRequested {
+		mscc = append(mscc, diam.NewAVP(avp.RequestedServiceUnit, avp.Mbit, 0, &diam.GroupedAVP{
+			AVP: []*diam.AVP{diam.NewAVP(avp.CCTotalOctets, avp.Mbit, 0, datatype.Unsigned64(p.RequestedTotalOctets))},
+		}))
+	}
+	m.NewAVP(avp.MultipleServicesCreditControl, avp.Mbit, 0, &diam.GroupedAVP{AVP: mscc})
 	resp, err := c.roundTrip(ctx, m)
 	if err != nil {
 		return nil, err
@@ -285,13 +341,27 @@ func (c *Client) handleCCA(_ diam.Conn, m *diam.Message) {
 		c.log.Warn("gy: received CCA with no matching pending request", "hop_by_hop_id", m.Header.HopByHopID)
 		return
 	}
-	ch <- m
+	// Audit M-17: a second answer for the same Hop-by-Hop Identifier
+	// (one already taken, its channel full) has no outstanding request
+	// left — RFC 6733 §3: "An answer message that is received with an
+	// unknown Hop-by-Hop Identifier MUST be discarded." A blocking send
+	// here hung the handler, and go-diameter waits for its handlers
+	// before closing the connection.
+	select {
+	case ch <- m:
+	default:
+		c.log.Warn("gy: duplicate answer discarded", "hop_by_hop_id", m.Header.HopByHopID, "end_to_end_id", m.Header.EndToEndID)
+	}
 }
 
-// decodeCCA extracts Result-Code and, if present, a Granted-Service-Unit's
-// CC-Total-Octets from inside the first Multiple-Services-Credit-Control
-// AVP (RFC 4006 §8.16's grouped structure: MSCC contains an optional
-// Granted-Service-Unit, itself containing CC-Total-Octets).
+// decodeCCA extracts Result-Code and, from the first
+// Multiple-Services-Credit-Control AVP (RFC 4006 §8.16: "[
+// Granted-Service-Unit ] ... [ Validity-Time ] [ Result-Code ] [
+// Final-Unit-Indication ]"), the granted CC-Total-Octets, Validity-Time,
+// Final-Unit-Indication and the MSCC's own Result-Code. A failing MSCC
+// Result-Code (e.g. 4012 DIAMETER_CREDIT_LIMIT_REACHED for the rating
+// group) under a successful command-level one is the effective result for
+// this SMF's single rating group (audit C-4).
 func (c *Client) decodeCCA(m *diam.Message, sessionID string) (*CCAResult, error) {
 	res := &CCAResult{}
 	rcAVP, err := m.FindAVP(avp.ResultCode, 0)
@@ -319,24 +389,88 @@ func (c *Client) decodeCCA(m *diam.Message, sessionID string) (*CCAResult, error
 		return res, nil
 	}
 	for _, a := range mscc.AVP {
-		if a.Code != avp.GrantedServiceUnit {
-			continue
-		}
-		gsu, ok := a.Data.(*diam.GroupedAVP)
-		if !ok {
-			continue
-		}
-		for _, g := range gsu.AVP {
-			if g.Code != avp.CCTotalOctets {
+		switch a.Code {
+		case avp.GrantedServiceUnit:
+			gsu, ok := a.Data.(*diam.GroupedAVP)
+			if !ok {
 				continue
 			}
-			if total, ok := g.Data.(datatype.Unsigned64); ok {
-				res.HasGrant = true
-				res.GrantedTotalOctets = uint64(total)
+			for _, g := range gsu.AVP {
+				if g.Code != avp.CCTotalOctets {
+					continue
+				}
+				if total, ok := g.Data.(datatype.Unsigned64); ok {
+					res.HasGrant = true
+					res.GrantedTotalOctets = uint64(total)
+				}
 			}
+		case avp.ValidityTime:
+			if v, ok := a.Data.(datatype.Unsigned32); ok {
+				res.ValidityTime = time.Duration(v) * time.Second
+			}
+		case avp.ResultCode:
+			if v, ok := a.Data.(datatype.Unsigned32); ok && uint32(v) != diameterSuccess {
+				res.ResultCode = uint32(v)
+			}
+		case avp.FinalUnitIndication:
+			fu, err := decodeFinalUnit(a)
+			if err != nil {
+				return nil, err
+			}
+			res.FinalUnit = fu
 		}
 	}
 	return res, nil
+}
+
+// decodeFinalUnit decodes a Final-Unit-Indication (RFC 4006 §8.34).
+// "The Final-Unit-Action AVP ... MUST always be present if the
+// Final-Unit-Indication AVP is included in a command." An unknown action
+// value is kept as is: §8.35 makes TERMINATE "the default handling,
+// applicable whenever the credit-control client receives an unsupported
+// Final-Unit-Action value", which the caller applies.
+func decodeFinalUnit(a *diam.AVP) (*FinalUnit, error) {
+	g, ok := a.Data.(*diam.GroupedAVP)
+	if !ok {
+		return nil, fmt.Errorf("gy: Final-Unit-Indication is not grouped")
+	}
+	fu := &FinalUnit{}
+	hasAction := false
+	for _, c := range g.AVP {
+		switch c.Code {
+		case avp.FinalUnitAction:
+			if v, ok := c.Data.(datatype.Enumerated); ok {
+				fu.Action, hasAction = FinalUnitAction(v), true
+			}
+		case avp.RestrictionFilterRule:
+			fu.RestrictionRules = append(fu.RestrictionRules, string(c.Data.Serialize()))
+		case avp.FilterID:
+			fu.FilterIDs = append(fu.FilterIDs, string(c.Data.Serialize()))
+		case avp.RedirectServer:
+			rs, ok := c.Data.(*diam.GroupedAVP)
+			if !ok {
+				continue
+			}
+			for _, r := range rs.AVP {
+				switch r.Code {
+				case avp.RedirectAddressType:
+					if v, ok := r.Data.(datatype.Enumerated); ok {
+						fu.RedirectAddressType = uint32(v)
+						fu.HasRedirect = true
+					}
+				case avp.RedirectServerAddress:
+					fu.RedirectAddress = string(r.Data.Serialize())
+				}
+			}
+		}
+	}
+	if !hasAction {
+		return nil, fmt.Errorf("gy: Final-Unit-Indication without Final-Unit-Action (RFC 4006 §8.34)")
+	}
+	if fu.HasRedirect && fu.RedirectAddress == "" {
+		fu.HasRedirect = false
+	}
+	return fu, nil
 }
 
 var sessionIDCounter uint32

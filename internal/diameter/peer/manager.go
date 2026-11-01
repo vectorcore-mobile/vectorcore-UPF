@@ -642,7 +642,11 @@ func (m *Manager) Snapshot() []PeerStatus {
 
 // SelectPeer prefers a ready direct application peer, then a ready relay.
 func (m *Manager) SelectPeer(app uint32, realm string) (*Peer, error) {
+	// Held until the result is built: the chosen record's conn and
+	// identity change under m.mu on reconnect and Close (found during
+	// audit C-4: reading them after RUnlock was a data race).
 	m.mu.RLock()
+	defer m.mu.RUnlock()
 	direct, relay := []*record{}, []*record{}
 	connected := 0
 	for _, p := range m.peers {
@@ -656,7 +660,6 @@ func (m *Manager) SelectPeer(app uint32, realm string) (*Peer, error) {
 			relay = append(relay, p)
 		}
 	}
-	m.mu.RUnlock()
 	candidates, kind := direct, "direct"
 	if len(candidates) == 0 {
 		candidates, kind = relay, "relay"
@@ -706,6 +709,7 @@ func (m *Manager) SelectPeerForDestination(app uint32, realm, destinationHost st
 		return m.SelectPeer(app, realm)
 	}
 	m.mu.RLock()
+	defer m.mu.RUnlock() // see SelectPeer
 	var direct, relay []*record
 	for _, p := range m.peers {
 		if p.state != Ready || p.conn == nil {
@@ -717,7 +721,6 @@ func (m *Manager) SelectPeerForDestination(app uint32, realm, destinationHost st
 			relay = append(relay, p)
 		}
 	}
-	m.mu.RUnlock()
 	candidates := direct
 	kind := "direct-exact-host"
 	if len(candidates) == 0 {

@@ -47,25 +47,29 @@ func TestDSCPForQCI(t *testing.T) {
 	}
 }
 
+// EffectiveMBR moved from Rule to AMBR itself when AMBR stopped being a
+// standing/always-on Rule field and became FallbackPolicy-only content
+// (see policy.AMBR's and policy.FallbackPolicy's doc comments) — these
+// tests exercise the same behavior, just against the new home.
 func TestEffectiveMBR_NeitherSet(t *testing.T) {
-	r := policy.Rule{}
-	ul, dl, ok := r.EffectiveMBR(0, 0)
+	a := policy.AMBR{}
+	ul, dl, ok := a.EffectiveMBR(0, 0)
 	if ok || ul != 0 || dl != 0 {
 		t.Errorf("EffectiveMBR(0,0) = %d,%d,%v, want 0,0,false (unlimited)", ul, dl, ok)
 	}
 }
 
 func TestEffectiveMBR_OnlyPeerSet(t *testing.T) {
-	r := policy.Rule{}
-	ul, dl, ok := r.EffectiveMBR(5000, 8000)
+	a := policy.AMBR{}
+	ul, dl, ok := a.EffectiveMBR(5000, 8000)
 	if !ok || ul != 5000 || dl != 8000 {
 		t.Errorf("EffectiveMBR(5000,8000) = %d,%d,%v, want 5000,8000,true", ul, dl, ok)
 	}
 }
 
 func TestEffectiveMBR_OnlyLocalSet(t *testing.T) {
-	r := policy.Rule{AMBR: policy.AMBR{UL: 2000, DL: 4000}}
-	ul, dl, ok := r.EffectiveMBR(0, 0)
+	a := policy.AMBR{UL: 2000, DL: 4000}
+	ul, dl, ok := a.EffectiveMBR(0, 0)
 	if !ok || ul != 2000 || dl != 4000 {
 		t.Errorf("EffectiveMBR(0,0) with local AMBR = %d,%d,%v, want 2000,4000,true", ul, dl, ok)
 	}
@@ -75,8 +79,8 @@ func TestEffectiveMBR_OnlyLocalSet(t *testing.T) {
 // this project implements: local policy caps the peer-signaled value, it
 // does not blindly replace it in either direction.
 func TestEffectiveMBR_StricterWins(t *testing.T) {
-	r := policy.Rule{AMBR: policy.AMBR{UL: 1000, DL: 10000}}
-	ul, dl, ok := r.EffectiveMBR(5000 /* peer UL, local stricter */, 2000 /* peer DL, peer stricter */)
+	a := policy.AMBR{UL: 1000, DL: 10000}
+	ul, dl, ok := a.EffectiveMBR(5000 /* peer UL, local stricter */, 2000 /* peer DL, peer stricter */)
 	if !ok {
 		t.Fatal("EffectiveMBR ok=false, want true")
 	}

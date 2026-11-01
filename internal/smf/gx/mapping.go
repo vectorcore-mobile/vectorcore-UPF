@@ -2,13 +2,12 @@ package gx
 
 import (
 	"fmt"
-	"strconv"
-	"strings"
 
 	"github.com/fiorix/go-diameter/v4/diam"
 	"github.com/fiorix/go-diameter/v4/diam/datatype"
 
 	"vectorcore-upf/internal/gtpv2/tft"
+	"vectorcore-upf/internal/ipfilter"
 	"vectorcore-upf/internal/smf/policy"
 )
 
@@ -36,7 +35,56 @@ const (
 	avpPriorityLevel               = 1046 // §5.3.45
 	avpPreemptionCapability        = 1047 // §5.3.46
 	avpPreemptionVulnerability     = 1048 // §5.3.47
+	// Audit M-3/M-15 (docs/compliance/m3-m15-apn-ambr-bearer-binding.md):
+	avpPrecedence = 1010 // §5.3.11 "The Precedence AVP (AVP code 1010) is of type Unsigned32."
+	// §5.3.39 "The APN-Aggregate-Max-Bitrate-DL AVP (AVP code 1040) is of
+	// type Unsigned32"; §5.3.40 "... -UL AVP (AVP code 1041)".
+	avpAPNAggregateMaxBitrateDL = 1040
+	avpAPNAggregateMaxBitrateUL = 1041
 )
+
+// kbpsToBps converts this project's kbps into a Gx bitrate AVP's bits per
+// second, saturating at the Unsigned32 maximum (§5.3.39: values above it
+// need the Extended-BW-NR feature this client does not support).
+func kbpsToBps(kbps uint64) uint32 {
+	if kbps > (1<<32-1)/1000 {
+		return 1<<32 - 1
+	}
+	return uint32(kbps * 1000)
+}
+
+// apnAMBRFrom reads the authorized APN-AMBR from a CCA's or RAR's
+// command-level QoS-Information (TS 29.212 §4.5.5.7: "The authorized QoS
+// per APN, if provisioned by the PCRF, shall be provisioned at RAR or CCA
+// command level using the QoS-Information AVP"), or nil if absent. A
+// direction the PCRF leaves out keeps no limit from this message (0).
+func apnAMBRFrom(avps []*diam.AVP) *policy.AMBR {
+	for _, a := range avps {
+		if a.Code != avpQoSInformation || a.VendorID != vendor3GPP {
+			continue
+		}
+		g, ok := a.Data.(*diam.GroupedAVP)
+		if !ok {
+			continue
+		}
+		var out policy.AMBR
+		found := false
+		if v := findChild(g, avpAPNAggregateMaxBitrateUL, vendor3GPP); v != nil {
+			if n, ok := v.Data.(datatype.Unsigned32); ok {
+				out.UL, found = bpsToKbps(uint32(n)), true
+			}
+		}
+		if v := findChild(g, avpAPNAggregateMaxBitrateDL, vendor3GPP); v != nil {
+			if n, ok := v.Data.(datatype.Unsigned32); ok {
+				out.DL, found = bpsToKbps(uint32(n)), true
+			}
+		}
+		if found {
+			return &out
+		}
+	}
+	return nil
+}
 
 // bpsToKbps converts a Gx Max-Requested-Bandwidth-*/Guaranteed-Bitrate-*
 // AVP value (TS 29.212 §5.3.25: "guaranteed bitrate in bits per second")
@@ -68,9 +116,21 @@ func chargingRuleFromDefinition(g *diam.GroupedAVP) (policy.DynamicRule, error) 
 	}
 	r.Name = string(name)
 
-	if flowGrp := findChild(g, avpFlowInformation, vendor3GPP); flowGrp != nil {
-		if fg, ok := flowGrp.Data.(*diam.GroupedAVP); ok {
-			applyFlowInformation(fg, &r)
+	// TS 29.212 §5.3.4: "*[ Flow-Information ]" — every entry (audit
+	// M-15).
+	for _, a := range g.AVP {
+		if a.Code != avpFlowInformation || a.VendorID != vendor3GPP {
+			continue
+		}
+		if fg, ok := a.Data.(*diam.GroupedAVP); ok {
+			if f, ok := flowFromInformation(fg); ok {
+				r.Flows = append(r.Flows, f)
+			}
+		}
+	}
+	if p := findChild(g, avpPrecedence, vendor3GPP); p != nil {
+		if v, ok := p.Data.(datatype.Unsigned32); ok {
+			r.HasPrecedence, r.Precedence = true, uint32(v)
 		}
 	}
 	if qosGrp := findChild(g, avpQoSInformation, vendor3GPP); qosGrp != nil {
@@ -83,43 +143,38 @@ func chargingRuleFromDefinition(g *diam.GroupedAVP) (policy.DynamicRule, error) 
 	return r, nil
 }
 
-// applyFlowInformation reads at most the first Flow-Information AVP's
-// Flow-Description/Flow-Direction into r — TS 29.212 §5.3.4 allows
-// multiple Flow-Information AVPs per rule ("*[ Flow-Information ]"), but
-// this project's internal/gtpv2/tft carries only a single (protocol,
-// remote-port) filter per bearer (the same documented scope cut Stage B
-// Phase 8 made for the SGW-facing Bearer TFT IE) — additional
-// Flow-Information entries beyond the first are DEFERRED, see the
-// compliance doc.
-func applyFlowInformation(g *diam.GroupedAVP, r *policy.DynamicRule) {
+// flowFromInformation reads one Flow-Information AVP's Flow-Description
+// and Flow-Direction. ok is false when the Flow-Description cannot be
+// expressed as a TFT packet filter (see FlowFromDescription); the rule
+// keeps its other flows.
+func flowFromInformation(g *diam.GroupedAVP) (policy.Flow, bool) {
 	descAVP := findChild(g, avpFlowDescription, vendor3GPP)
 	if descAVP == nil {
-		return
+		return policy.Flow{}, false
 	}
 	desc, ok := descAVP.Data.(datatype.OctetString)
 	if !ok {
-		return
+		return policy.Flow{}, false
 	}
-	proto, hasProto, port, hasPort, ok := ParseFlowDescription(string(desc))
-	if !ok {
-		return
+	f, err := FlowFromDescription(string(desc))
+	if err != nil {
+		return policy.Flow{}, false
 	}
-	r.Protocol, r.HasFilter = proto, hasProto || hasPort
-	r.HasRemotePort, r.RemotePort = hasPort, port
-
-	r.Direction = tft.DirectionBidirection
+	// §5.3.65: "UNSPECIFIED (0) ... The service data flow detection shall
+	// apply the filter for uplink traffic as if the filter was
+	// bidirectional"; an absent Flow-Direction is treated the same.
+	f.Direction = tft.DirectionBidirection
 	if dirAVP := findChild(g, avpFlowDirection, vendor3GPP); dirAVP != nil {
 		if d, ok := dirAVP.Data.(datatype.Enumerated); ok {
 			switch int32(d) {
-			case 1: // TS 29.212 §5.3.65: "DOWNLINK (1)"
-				r.Direction = tft.DirectionDownlink
+			case 1: // "DOWNLINK (1)"
+				f.Direction = tft.DirectionDownlink
 			case 2: // "UPLINK (2)"
-				r.Direction = tft.DirectionUplink
-			case 3: // "BIDIRECTIONAL (3)"
-				r.Direction = tft.DirectionBidirection
+				f.Direction = tft.DirectionUplink
 			}
 		}
 	}
+	return f, true
 }
 
 // applyQoSInformation reads QoS-Class-Identifier, Max-Requested-Bandwidth-
@@ -211,67 +266,51 @@ func findChild(g *diam.GroupedAVP, code uint32, vendorID uint32) *diam.AVP {
 	return nil
 }
 
-// ParseFlowDescription extracts (protocol, remote port) from a Gx
-// Flow-Description AVP value — an IPFilterRule string per TS 29.214
-// §5.4.2 (not a local spec; TS 29.212 §5.3.53 references it without
-// redefining the grammar). Full IPFilterRule syntax is
-// "action dir proto from src [ports] to dst [ports] [options]"
-// (RFC 3588-derived, ipfw-style) — this project deliberately scopes down
-// to exactly what internal/gtpv2/tft's Bearer TFT model already carries
-// (a single IP protocol number plus a single remote port), the same
-// scope cut Stage B Phase 8 made for the SGW-facing direction — full
-// address/port-range/multi-clause filtering is DEFERRED, see the
-// compliance doc.
+// FlowFromDescription converts a Gx Flow-Description AVP value — an
+// IPFilterRule (TS 29.212 §5.3.53 / §5.4.2, RFC 6733 §4.3, parsed by
+// internal/ipfilter) — into a service data flow filter. The remote end is
+// the rule's src for "out" (to the terminal) and its dst for "in" (from
+// the terminal) — ipfilter.Rule.Remote/Local, RFC 6733 §4.3. Before audit
+// M-15 the port after "to <dst>" was taken as the remote port, which for
+// the usual "permit out ... from <remote> <port> to assigned <port>" is
+// the UE's own port.
 //
-// Recognized subset: "permit|deny <in|out> <proto> from <src> [<ports>]
-// to <dst> [<ports>]", where <proto> is either a decimal IANA protocol
-// number or the literal "ip" (wildcard, no protocol match — hasProtocol
-// false), and a trailing numeric token immediately after "to <dst>" (or
-// "from <src>") is taken as the single remote port. Returns ok=false for
-// any input that doesn't parse as at least "action dir proto from .. to
-// ..".
+// The local (UE) address is not part of the filter: it is the UE itself
+// ("assigned"), and a TFT local-address component needs the UE's support
+// for it (TS 24.008 Table 10.5.162). A port list with more than one range
+// or a "deny" rule cannot be one TFT packet filter and is rejected, as is
+// anything ipfilter.Parse rejects.
 //
 // This is a public function parsing content that originated from an
-// external Diameter peer (the PCRF) — see FuzzParseFlowDescription in
+// external Diameter peer (the PCRF) — see FuzzFlowFromDescription in
 // mapping_test.go (C20).
-func ParseFlowDescription(s string) (protocol uint8, hasProtocol bool, remotePort uint16, hasRemotePort bool, ok bool) {
-	fields := strings.Fields(s)
-	if len(fields) < 6 {
-		return 0, false, 0, false, false
+func FlowFromDescription(s string) (policy.Flow, error) {
+	r, err := ipfilter.Parse(s)
+	if err != nil {
+		return policy.Flow{}, err
 	}
-	// fields[0]=action fields[1]=dir fields[2]=proto fields[3]="from" ...
-	if fields[3] != "from" {
-		return 0, false, 0, false, false
+	if r.Action != ipfilter.Permit {
+		return policy.Flow{}, fmt.Errorf("gx: Flow-Description %q: only permit rules describe a flow", s)
 	}
-	toIdx := -1
-	for i := 4; i < len(fields); i++ {
-		if fields[i] == "to" {
-			toIdx = i
-			break
+	remote, local := r.Remote(), r.Local()
+	if len(remote.Ports) > 1 || len(local.Ports) > 1 {
+		return policy.Flow{}, fmt.Errorf("gx: Flow-Description %q: a port list cannot be one packet filter", s)
+	}
+	for _, ps := range [][]ipfilter.PortRange{remote.Ports, local.Ports} {
+		if len(ps) == 1 && ps[0].Hi == 0 {
+			// Port 0 matches no real flow, and 0 is this model's "any".
+			return policy.Flow{}, fmt.Errorf("gx: Flow-Description %q: port 0", s)
 		}
 	}
-	if toIdx < 0 || toIdx+1 >= len(fields) {
-		return 0, false, 0, false, false
+	f := policy.Flow{HasProtocol: r.Proto != 0, Protocol: r.Proto}
+	if remote.Prefix.IsValid() {
+		f.Remote = remote.Prefix.Masked()
 	}
-	if fields[2] != "ip" {
-		n, err := strconv.ParseUint(fields[2], 10, 8)
-		if err != nil {
-			return 0, false, 0, false, false
-		}
-		protocol, hasProtocol = uint8(n), true
+	if len(remote.Ports) == 1 {
+		f.RemotePortLo, f.RemotePortHi = remote.Ports[0].Lo, remote.Ports[0].Hi
 	}
-	// A trailing numeric token after the destination address is this
-	// project's scoped-down "remote port" — a port range ("N-M") takes
-	// the range's first value, matching internal/gtpv2/tft's own
-	// single-port model.
-	if toIdx+2 < len(fields) {
-		portTok := fields[toIdx+2]
-		if idx := strings.IndexByte(portTok, '-'); idx > 0 {
-			portTok = portTok[:idx]
-		}
-		if n, err := strconv.ParseUint(portTok, 10, 16); err == nil {
-			remotePort, hasRemotePort = uint16(n), true
-		}
+	if len(local.Ports) == 1 {
+		f.LocalPortLo, f.LocalPortHi = local.Ports[0].Lo, local.Ports[0].Hi
 	}
-	return protocol, hasProtocol, remotePort, hasRemotePort, true
+	return f, nil
 }

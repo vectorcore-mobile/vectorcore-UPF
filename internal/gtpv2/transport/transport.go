@@ -18,7 +18,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"vectorcore-upf/internal/gtpv2/ie"
 	"vectorcore-upf/internal/gtpv2/message"
+	"vectorcore-upf/internal/panicguard"
 )
 
 // inboundCacheTTL is how long a server-side response is held for
@@ -154,6 +156,8 @@ func (c *Conn) Serve(ctx context.Context) error {
 		case c.dispatchSem <- struct{}{}:
 			go func() {
 				defer func() { <-c.dispatchSem }()
+				// Audit M-9: one bad packet must not take the SMF down.
+				defer panicguard.Recover(c.log, "GTPv2-C packet", "from", addr)
 				c.dispatch(addr, pkt)
 			}()
 		default:
@@ -180,16 +184,7 @@ func (c *Conn) dispatch(addr *net.UDPAddr, raw []byte) {
 		}
 		var lenErr *message.ErrInvalidLength
 		if errors.As(err, &lenErr) {
-			// Per TS 29.274 Rel-15 §7.7.3: Echo Request and Response
-			// messages are both exempted from (or never subject to) the
-			// "send Invalid Length response" rule — Echo Request
-			// explicitly ("Apart from a piggybacked GTP message or an
-			// Echo Request message..."), Response messages always
-			// ("...shall silently discard the message"). This phase only
-			// has Echo Request/Response in scope, so every case here is
-			// silently discarded; no Invalid Length response is ever
-			// sent by this phase's transport.
-			c.log.Warn("GTPv2-C: invalid length — silently discarded per §7.7.3", "from", addr, "msg_type", lenErr.Hdr.MessageType)
+			c.replyInvalidLength(addr, lenErr.Hdr)
 			return
 		}
 		c.log.Warn("GTPv2-C: invalid header — dropped", "from", addr, "error", err)
@@ -212,6 +207,36 @@ func (c *Conn) dispatch(addr *net.UDPAddr, raw []byte) {
 	}
 
 	c.processRequest(addr, h, body, raw)
+}
+
+// replyInvalidLength applies TS 29.274 §7.7.3 to a message whose GTP
+// Length field runs past the UDP payload (audit M-5): "Apart from a
+// piggybacked GTP message or an Echo Request message, if a GTP entity
+// receives a Request message within an IP/UDP packet of a length that is
+// inconsistent with the value specified in the Length field of the GTP
+// header, then the receiving GTP entity should log the error and shall
+// send the Response message with Cause IE value set to "Invalid Length"";
+// a Response "shall silently discard the message". The body cannot be
+// trusted, so the response carries TEID 0 — §5.5.2's implementation option
+// ("the node may not look up the remote peer's TEID and set the GTPv2-C
+// header TEID to zero in the response message") — and only the Cause.
+// Unknown message types are silently discarded (§7.7.4).
+func (c *Conn) replyInvalidLength(addr *net.UDPAddr, h message.Header) {
+	respType, known := message.ResponseTypeFor(h.MessageType)
+	if !known || h.PiggyBacked || h.MessageType == message.MsgTypeEchoRequest || isResponseType(h.MessageType) {
+		c.log.Warn("GTPv2-C: invalid length — silently discarded (§7.7.3)", "from", addr, "msg_type", h.MessageType)
+		return
+	}
+	c.log.Warn("GTPv2-C: invalid length — answered with Cause \"Invalid length\" (§7.7.3)", "from", addr, "msg_type", h.MessageType, "seq", h.SequenceNumber)
+	resp, err := message.Marshal(message.Header{Version: 2, HasTEID: true, MessageType: respType, SequenceNumber: h.SequenceNumber},
+		[]*ie.IE{ie.NewCause(ie.CauseInvalidLength, 0, 0, 0, nil)})
+	if err != nil {
+		c.log.Error("GTPv2-C: failed to marshal Invalid Length response", "error", err)
+		return
+	}
+	if err := c.Reply(addr, resp); err != nil {
+		c.log.Warn("GTPv2-C: failed to send Invalid Length response", "to", addr, "error", err)
+	}
 }
 
 func (c *Conn) processRequest(addr *net.UDPAddr, h message.Header, body []byte, raw []byte) {
@@ -340,13 +365,8 @@ func (c *Conn) Send(ctx context.Context, addr *net.UDPAddr, raw []byte) ([]byte,
 		if _, err := c.conn.WriteToUDP(raw, addr); err != nil {
 			return nil, fmt.Errorf("GTPv2-C send: %w", err)
 		}
-		select {
-		case res := <-result:
-			return res.raw, res.err
-		case <-tCtx.Done():
-			return nil, ctx.Err()
-		case <-time.After(c.t3):
-			// retransmit
+		if raw, done, err := awaitResponse(ctx, tCtx, result, c.t3, reqHdr.SequenceNumber); done {
+			return raw, err
 		}
 	}
 	return nil, fmt.Errorf("GTPv2-C: no response after %d attempts (seq=%d)", c.n3, reqHdr.SequenceNumber)
@@ -386,4 +406,28 @@ func (c *Conn) AllocSeq() uint32 {
 // Close shuts down the connection.
 func (c *Conn) Close() error {
 	return c.conn.Close()
+}
+
+// awaitResponse waits one retransmission interval for the response to
+// request seq. done=false means the interval passed: retransmit.
+// deliverResponse posts the response and then cancels tCtx, so both can
+// be ready at once; the response wins. Before (found during audit M-9),
+// Send could return (nil, nil) for an answered request.
+func awaitResponse(ctx, tCtx context.Context, result <-chan pendingResult, interval time.Duration, seq uint32) (raw []byte, done bool, err error) {
+	select {
+	case res := <-result:
+		return res.raw, true, res.err
+	case <-tCtx.Done():
+		select {
+		case res := <-result:
+			return res.raw, true, res.err
+		default:
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, true, err
+		}
+		return nil, true, fmt.Errorf("GTPv2-C: transaction seq=%d cancelled", seq)
+	case <-time.After(interval):
+		return nil, false, nil
+	}
 }

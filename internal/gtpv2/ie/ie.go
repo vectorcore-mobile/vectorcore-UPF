@@ -51,6 +51,21 @@ func (i *IE) Marshal() []byte {
 // ParseIEs decodes a sequence of IEs from b. b must be exactly the IE
 // region of a message body (already bounded by the header's declared
 // Length field by the caller — see message.ParseHeader).
+// InvalidLengthError is an IE whose Length field runs past the end of the
+// message — TS 29.274 §7.7.7: detectable "If the Length value in the IE
+// header is greater than the overall length of the message", answered with
+// "Invalid length" and "the type and instance of the offending IE" (audit
+// M-5).
+type InvalidLengthError struct {
+	Type, Instance uint8
+	Length         uint16
+	Have           int
+}
+
+func (e *InvalidLengthError) Error() string {
+	return fmt.Sprintf("GTPv2-C IE type %d instance %d value truncated: need %d, have %d", e.Type, e.Instance, e.Length, e.Have)
+}
+
 func ParseIEs(b []byte) ([]*IE, error) {
 	var ies []*IE
 	for len(b) > 0 {
@@ -62,7 +77,7 @@ func ParseIEs(b []byte) ([]*IE, error) {
 		instance := b[3] & 0x0F
 		b = b[4:]
 		if int(length) > len(b) {
-			return nil, fmt.Errorf("GTPv2-C IE type %d value truncated: need %d, have %d", typ, length, len(b))
+			return nil, &InvalidLengthError{Type: typ, Instance: instance, Length: length, Have: len(b)}
 		}
 		val := make([]byte, length)
 		copy(val, b[:length])

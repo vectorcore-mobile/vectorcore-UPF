@@ -152,3 +152,94 @@ func TestCreateSession_IPv6PCOOfferedWhenRequestedAndConfigured(t *testing.T) {
 		t.Fatal("response missing PCO — expected DNS IPv6 address")
 	}
 }
+
+// deleteSession sends a Delete Session Request for the session whose
+// control TEID is teid and asserts it was accepted.
+func deleteSession(t *testing.T, s *testServer, seq, teid uint32) {
+	t.Helper()
+	raw, _ := message.Marshal(message.Header{Version: 2, HasTEID: true, MessageType: message.MsgTypeDeleteSessionRequest, TEID: teid, SequenceNumber: seq}, nil)
+	if cause, _ := acceptedCause(t, s.sendRecvRaw(t, raw)); cause != ie.CauseRequestAccepted {
+		t.Fatalf("Delete Session: cause = %d, want accepted", cause)
+	}
+}
+
+// TestDeleteSession_ReleasesAddresses is the audit C-2 regression: TS
+// 23.401 Rel-15 §5.3.1.2.2 makes the node in the PDN GW role responsible
+// to "allocate and release the IPv6 prefix". Releasing a session must
+// return its /64 to Pool6 (and, for IPv4v6, its IPv4 address to Pool).
+func TestDeleteSession_ReleasesAddresses(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		pdnType         uint8
+		want4, wantPfx6 int // pool usage while attached
+	}{
+		{"IPv6", ie.PDNTypeIPv6, 0, 1},
+		{"IPv4v6", ie.PDNTypeIPv4v6, 1, 1},
+		{"IPv4", ie.PDNTypeIPv4, 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool6, err := ippool.New6("2001:db8:45::/48")
+			if err != nil {
+				t.Fatalf("ippool.New6: %v", err)
+			}
+			apn := &gtpc.APN{Name: "internet", Pool6: pool6}
+			s := newTestServer(t, "10.45.0.0/28", apn, false, false)
+
+			cause, ies := acceptedCause(t, s.sendRecvRaw(t, buildCSReq(1, "001010000000001", "internet", tc.pdnType, 0xAAAA0001, ie.IFTypeS5S8CSGW)))
+			if cause != ie.CauseRequestAccepted {
+				t.Fatalf("cause = %d, want accepted", cause)
+			}
+			if apn.Pool.Len() != tc.want4 || pool6.Len() != tc.wantPfx6 {
+				t.Fatalf("attached: Pool.Len=%d Pool6.Len=%d, want %d/%d", apn.Pool.Len(), pool6.Len(), tc.want4, tc.wantPfx6)
+			}
+			deleteSession(t, s, 2, smfControlTEID(t, ies))
+			if apn.Pool.Len() != 0 || pool6.Len() != 0 {
+				t.Fatalf("after Delete Session: Pool.Len=%d Pool6.Len=%d, want 0/0 — address leaked", apn.Pool.Len(), pool6.Len())
+			}
+		})
+	}
+}
+
+// TestCreateSession_IPv6ReattachDoesNotLeakPrefix: a same-EBI re-attach
+// evicts the prior session (C8) through the same releaseSession path, so
+// the evicted session's /64 must come back too.
+func TestCreateSession_IPv6ReattachDoesNotLeakPrefix(t *testing.T) {
+	pool6, err := ippool.New6("2001:db8:45::/48")
+	if err != nil {
+		t.Fatalf("ippool.New6: %v", err)
+	}
+	apn := &gtpc.APN{Name: "internet", Pool6: pool6}
+	s := newTestServer(t, "10.45.0.0/28", apn, false, false)
+	for seq := uint32(1); seq <= 3; seq++ {
+		raw := buildCSReq(seq, "001010000000001", "internet", ie.PDNTypeIPv6, 0xAAAA0000+seq, ie.IFTypeS5S8CSGW)
+		if cause, _ := acceptedCause(t, s.sendRecvRaw(t, raw)); cause != ie.CauseRequestAccepted {
+			t.Fatalf("attach %d: cause = %d, want accepted", seq, cause)
+		}
+	}
+	if pool6.Len() != 1 {
+		t.Fatalf("Pool6.Len = %d after 3 same-EBI attaches, want 1 — evicted sessions leaked their prefixes", pool6.Len())
+	}
+}
+
+// TestIPv6AttachDetachCycle_SingletonPoolNeverExhausts: a /64 parent pool
+// holds exactly one prefix. Before the C-2 fix the second attach after a
+// detach failed with All dynamic addresses are occupied; every cycle must
+// now succeed.
+func TestIPv6AttachDetachCycle_SingletonPoolNeverExhausts(t *testing.T) {
+	pool6, err := ippool.New6("2001:db8:45::/64")
+	if err != nil {
+		t.Fatalf("ippool.New6: %v", err)
+	}
+	apn := &gtpc.APN{Name: "internet", Pool6: pool6}
+	s := newTestServer(t, "10.45.0.0/28", apn, false, false)
+	seq := uint32(0)
+	for cycle := 0; cycle < 5; cycle++ {
+		seq++
+		cause, ies := acceptedCause(t, s.sendRecvRaw(t, buildCSReq(seq, "001010000000001", "internet", ie.PDNTypeIPv6, 0xAAAA0001, ie.IFTypeS5S8CSGW)))
+		if cause != ie.CauseRequestAccepted {
+			t.Fatalf("cycle %d: cause = %d, want accepted — the single /64 was not returned on detach", cycle, cause)
+		}
+		seq++
+		deleteSession(t, s, seq, smfControlTEID(t, ies))
+	}
+}

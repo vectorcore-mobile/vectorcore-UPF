@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"structs"
 	"sync"
 
 	"github.com/cilium/ebpf"
@@ -39,6 +40,11 @@ const (
 	// redirected to the header-enrichment proxy; everything else on the
 	// same rule forwards exactly like ActionForward.
 	ActionEnrich uint8 = 3
+	// ActionRedirect (audit C-4) matches ACTION_REDIRECT: an uplink rule
+	// whose FAR carries Redirect Information (TS 29.244 §5.4.7). Its
+	// TCP/80 traffic goes to upf_redirect_rb for internal/upf/redirect;
+	// the rest is dropped.
+	ActionRedirect uint8 = 4
 )
 
 // XDPDataplane manages the XDP GTP-U program and its BPF maps. It attaches
@@ -130,7 +136,7 @@ func NewWithMode(s5uIfname string, sgiIfnames []string, maxEntries int, driverMo
 		return nil, fmt.Errorf("bpf: load BPF spec: %w", err)
 	}
 	if maxEntries > 0 {
-		for _, name := range []string{"upf_ul_map", "upf_dl_map", "upf_dl6_map", "upf_rule_stats"} {
+		for _, name := range []string{"upf_ul_map", "upf_dl_map", "upf_dl6_map", "upf_rule_stats", "upf_qer_map"} {
 			if m, ok := spec.Maps[name]; ok {
 				m.MaxEntries = uint32(maxEntries)
 			}
@@ -222,41 +228,45 @@ func (d *XDPDataplane) ConfigureConfig(unknownTEIDDrop bool, dscpEnabled bool, d
 	return nil
 }
 
-// SetEnrichLoopbackIfindex writes the singleton XDP config map's
-// enrich_loopback_ifindex field (Stage F Phase 14b) — the ifindex
-// internal/upf/enrichrunner re-injects enriched frames on, so
-// ACTION_ENRICH never redirects that already-enriched traffic a second
-// time (see struct upf_config's doc comment in ebpf/xdp_upf_gtpu.c).
-// Read-modify-write against the existing singleton entry so this does not
-// clobber whatever ConfigureConfig already set.
-func (d *XDPDataplane) SetEnrichLoopbackIfindex(ifindex uint32) error {
-	var key uint32
-	var val XdpUpfGtpuUpfConfig
-	if err := d.objs.UpfConfigMap.Lookup(key, &val); err != nil {
-		return fmt.Errorf("bpf: upf_config_map lookup: %w", err)
-	}
-	val.EnrichLoopbackIfindex = ifindex
-	if err := d.objs.UpfConfigMap.Update(key, val, ebpf.UpdateAny); err != nil {
-		return fmt.Errorf("bpf: upf_config_map update: %w", err)
-	}
-	return nil
-}
+// Program returns the loaded, already-attached xdp_upf_gtpu_func program
+// handle (header-enrichment transport redesign — see
+// docs/compliance/header-enrichment-ringbuf-live-frames.md). Used by
+// internal/upf/enrichrunner to re-run the real decap/FIB/QER/DSCP logic
+// on a proxy-modified uplink frame via
+// BPF_PROG_RUN(BPF_F_TEST_XDP_LIVE_FRAMES), rather than writing it to any
+// device.
+func (d *XDPDataplane) Program() *ebpf.Program { return d.objs.XdpUpfGtpuFunc }
 
-// RegisterEnrichSocket registers fd (an AF_XDP socket's file descriptor,
-// internal/upf/enrichrunner.NewAFXDPSocket's return value) into
-// upf_enrich_xsks_map at queueID (Stage F Phase 14c). ebpf/xdp_upf_gtpu.c's
-// ACTION_ENRICH redirect (bpf_redirect_map(&upf_enrich_xsks_map,
-// ctx->rx_queue_index, XDP_PASS)) keys on the ingress RX queue index, so
-// the enrichment socket must be registered under the same queueID it was
-// opened on for redirected frames to actually reach it.
-func (d *XDPDataplane) RegisterEnrichSocket(queueID, fd int) error {
-	key := uint32(queueID)
-	val := uint32(fd)
-	if err := d.objs.UpfEnrichXsksMap.Update(key, val, ebpf.UpdateAny); err != nil {
-		return fmt.Errorf("bpf: upf_enrich_xsks_map update: %w", err)
-	}
-	return nil
-}
+// ReinjectTXProgram returns the loaded xdp_reinject_tx program handle —
+// a trivial, always-XDP_TX program (never attached to any real
+// interface) internal/upf/enrichrunner runs via
+// BPF_PROG_RUN(BPF_F_TEST_XDP_LIVE_FRAMES) to transmit an ACK-adjusted
+// downlink frame that handle_downlink already fully processed on its
+// first pass — see that program's doc comment in ebpf/xdp_upf_gtpu.c.
+func (d *XDPDataplane) ReinjectTXProgram() *ebpf.Program { return d.objs.XdpReinjectTx }
+
+// EnrichUplinkRingbuf returns the upf_enrich_ul_rb map — still-GTP-U-
+// encapsulated uplink frames ACTION_ENRICH diverted before decapsulation.
+func (d *XDPDataplane) EnrichUplinkRingbuf() *ebpf.Map { return d.objs.UpfEnrichUlRb }
+
+// EnrichDownlinkRingbuf returns the upf_enrich_dl_rb map — fully
+// processed downlink frames ACTION_ENRICH diverted after encapsulation.
+func (d *XDPDataplane) EnrichDownlinkRingbuf() *ebpf.Map { return d.objs.UpfEnrichDlRb }
+
+// NeighRequestRingbuf returns the ring buffer the XDP program reports
+// unresolved next hops on (audit M-10; record layout XdpUpfGtpuUpfNeighReq,
+// decoded by internal/upf/neigh).
+func (d *XDPDataplane) NeighRequestRingbuf() *ebpf.Map { return d.objs.UpfNeighRb }
+
+// UnknownTEIDRingbuf is the upf_teid_rb ring buffer: with unknown_teid_drop
+// set, the XDP program reports each dropped unknown-TEID G-PDU here so
+// internal/upf/gtpu can return an Error Indication (audit C-5, TS 29.281
+// §7.3.1).
+func (d *XDPDataplane) UnknownTEIDRingbuf() *ebpf.Map { return d.objs.UpfTeidRb }
+
+// RedirectRingbuf returns upf_redirect_rb (audit C-4): uplink HTTP frames
+// of ACTION_REDIRECT rules, for internal/upf/redirect.
+func (d *XDPDataplane) RedirectRingbuf() *ebpf.Map { return d.objs.UpfRedirectRb }
 
 func boolToU8(v bool) uint8 {
 	if v {
@@ -266,18 +276,53 @@ func boolToU8(v bool) uint8 {
 }
 
 // QER is the per-rule QoS Enforcement state a Compiler compiles into a BPF
-// map entry (Stage B Phase 7): Gate Status and MBR (kbps) come from PFCP
-// QER state (TS 29.244 §8.2.7/§8.2.8); DSCPEnabled/DSCPValue is this
-// project's locally-resolved QCI-driven marking (internal/smf/policy) —
-// see ebpf/xdp_upf_gtpu.c's file header comment for why there is no wire
-// IE for the latter. The token bucket's own runtime state
-// (tb_tokens/tb_last_ns) is owned entirely by the BPF program and is never
-// set from Go — it always starts zeroed on install.
+// map entry (Stage B Phase 7): Gate Status comes from PFCP QER state (TS
+// 29.244 §8.2.7); DSCPEnabled/DSCPValue is this project's locally-resolved
+// QCI-driven marking (internal/smf/policy) — see ebpf/xdp_upf_gtpu.c's
+// file header comment for why there is no wire IE for the latter. Slots
+// (audit M-3/M-15) name the shared upf_qer_map buckets holding the MBRs
+// (§8.2.8) of the PDR's QERs; 0 = none.
 type QER struct {
 	GateOpen    bool
 	DSCPEnabled bool
 	DSCPValue   uint8
-	MBRKbps     uint32
+	Slots       [MaxQERsPerRule]uint32
+}
+
+// MaxQERsPerRule is how many MBR-carrying QERs one PDR can reference in
+// the dataplane — the XDP program's UPF_MAX_QERS.
+const MaxQERsPerRule = 2
+
+// bpfQER is the generated (anonymous) struct upf_qer_state type.
+type bpfQER = struct {
+	_           structs.HostLayout
+	GateOpen    uint8
+	DscpEnabled uint8
+	DscpValue   uint8
+	Pad         uint8
+	QerSlot     [2]uint32
+}
+
+func qerValue(q QER) bpfQER {
+	return bpfQER{GateOpen: boolToU8(q.GateOpen), DscpEnabled: boolToU8(q.DSCPEnabled), DscpValue: q.DSCPValue, QerSlot: q.Slots}
+}
+
+// InstallQER writes shared QER bucket slot with an MBR of mbrKbps (0 =
+// unlimited), resetting its token bucket (audit M-3/M-15).
+func (d *XDPDataplane) InstallQER(slot, mbrKbps uint32) error {
+	if err := d.objs.UpfQerMap.Put(slot, XdpUpfGtpuUpfQerBucket{MbrKbps: mbrKbps}); err != nil {
+		return fmt.Errorf("bpf: upf_qer_map put slot=%d: %w", slot, err)
+	}
+	return nil
+}
+
+// RemoveQER deletes shared QER bucket slot. Returns nil if not present.
+func (d *XDPDataplane) RemoveQER(slot uint32) error {
+	err := d.objs.UpfQerMap.Delete(slot)
+	if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+		return fmt.Errorf("bpf: upf_qer_map delete slot=%d: %w", slot, err)
+	}
+	return nil
 }
 
 // InstallULRule inserts or updates one uplink forwarding rule, keyed by
@@ -286,9 +331,9 @@ type QER struct {
 // netip.Addr if the session has no address of that family; a dual-stack
 // bearer passes both, since one TEID can carry either family's inner
 // traffic (see planSession/sessionUEIPs).
-func (d *XDPDataplane) InstallULRule(teid uint32, ueIPv4, ueIPv6 netip.Addr, action uint8, counterID uint32, qer QER) error {
+func (d *XDPDataplane) InstallULRule(teid uint32, ueIPv4, ueIPv6 netip.Addr, action uint8, counterID uint32, qer QER, filters FilterSetRef) error {
 	key := XdpUpfGtpuUpfUlKey{Teid: teid}
-	val := XdpUpfGtpuUpfUlValue{Action: action, CounterId: counterID}
+	val := XdpUpfGtpuUpfUlValue{Action: action, CounterId: counterID, FilterSet: filters.ID, N_filters: filters.N}
 	if ueIPv4.IsValid() {
 		val.HasIp4 = 1
 		val.UeIp = ipToU32(ueIPv4)
@@ -297,10 +342,7 @@ func (d *XDPDataplane) InstallULRule(teid uint32, ueIPv4, ueIPv6 netip.Addr, act
 		val.HasIp6 = 1
 		val.UeIp6 = ip6ToBytes(ueIPv6)
 	}
-	val.Qer.GateOpen = boolToU8(qer.GateOpen)
-	val.Qer.DscpEnabled = boolToU8(qer.DSCPEnabled)
-	val.Qer.DscpValue = qer.DSCPValue
-	val.Qer.MbrKbps = qer.MBRKbps
+	val.Qer = qerValue(qer)
 	if err := d.objs.UpfUlMap.Put(key, val); err != nil {
 		return fmt.Errorf("bpf: upf_ul_map put teid=%#x: %w", teid, err)
 	}
@@ -335,7 +377,7 @@ type DLFilter struct {
 // ebpf/xdp_upf_gtpu.c's file header comment for why downlink has two
 // independent marking points and uplink has only one
 // (QER.DSCPEnabled/DSCPValue).
-func (d *XDPDataplane) InstallDLRule(ueIP netip.Addr, filter DLFilter, sgwTEID uint32, sgwIP, localIP netip.Addr, action uint8, counterID uint32, qer QER, innerDSCPEnabled bool, innerDSCPValue uint8) error {
+func (d *XDPDataplane) InstallDLRule(ueIP netip.Addr, filter DLFilter, sgwTEID uint32, sgwIP, localIP netip.Addr, action uint8, counterID uint32, qer QER, innerDSCPEnabled bool, innerDSCPValue uint8, filters FilterSetRef) error {
 	key := XdpUpfGtpuUpfDlKey{UeIp: ipToU32(ueIP)}
 	if filter.HasFilter {
 		key.Protocol = filter.Protocol
@@ -347,11 +389,10 @@ func (d *XDPDataplane) InstallDLRule(ueIP netip.Addr, filter DLFilter, sgwTEID u
 		SgwIp:     ipToU32(sgwIP),
 		LocalIp:   ipToU32(localIP),
 		CounterId: counterID,
+		FilterSet: filters.ID,
+		N_filters: filters.N,
 	}
-	val.Qer.GateOpen = boolToU8(qer.GateOpen)
-	val.Qer.DscpEnabled = boolToU8(qer.DSCPEnabled)
-	val.Qer.DscpValue = qer.DSCPValue
-	val.Qer.MbrKbps = qer.MBRKbps
+	val.Qer = qerValue(qer)
 	val.InnerDscpEnabled = boolToU8(innerDSCPEnabled)
 	val.InnerDscpValue = innerDSCPValue
 	if err := d.objs.UpfDlMap.Put(key, val); err != nil {
@@ -382,7 +423,7 @@ func (d *XDPDataplane) RemoveDLRule(ueIP netip.Addr, filter DLFilter) error {
 // exact same meaning as InstallDLRule's (the outer GTP-U transport this
 // project's dataplane builds is always IPv4 regardless of the inner UE
 // address family — see that file's header comment).
-func (d *XDPDataplane) InstallDL6Rule(ueIP netip.Addr, filter DLFilter, sgwTEID uint32, sgwIP, localIP netip.Addr, action uint8, counterID uint32, qer QER, innerDSCPEnabled bool, innerDSCPValue uint8) error {
+func (d *XDPDataplane) InstallDL6Rule(ueIP netip.Addr, filter DLFilter, sgwTEID uint32, sgwIP, localIP netip.Addr, action uint8, counterID uint32, qer QER, innerDSCPEnabled bool, innerDSCPValue uint8, filters FilterSetRef) error {
 	key := XdpUpfGtpuUpfDl6Key{UeIp6: ip6ToBytes(ueIP)}
 	if filter.HasFilter {
 		key.Protocol = filter.Protocol
@@ -394,11 +435,10 @@ func (d *XDPDataplane) InstallDL6Rule(ueIP netip.Addr, filter DLFilter, sgwTEID 
 		SgwIp:     ipToU32(sgwIP),
 		LocalIp:   ipToU32(localIP),
 		CounterId: counterID,
+		FilterSet: filters.ID,
+		N_filters: filters.N,
 	}
-	val.Qer.GateOpen = boolToU8(qer.GateOpen)
-	val.Qer.DscpEnabled = boolToU8(qer.DSCPEnabled)
-	val.Qer.DscpValue = qer.DSCPValue
-	val.Qer.MbrKbps = qer.MBRKbps
+	val.Qer = qerValue(qer)
 	val.InnerDscpEnabled = boolToU8(innerDSCPEnabled)
 	val.InnerDscpValue = innerDSCPValue
 	if err := d.objs.UpfDl6Map.Put(key, val); err != nil {
@@ -418,6 +458,81 @@ func (d *XDPDataplane) RemoveDL6Rule(ueIP netip.Addr, filter DLFilter) error {
 	err := d.objs.UpfDl6Map.Delete(key)
 	if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
 		return fmt.Errorf("bpf: upf_dl6_map delete ue_ip=%s: %w", ueIP, err)
+	}
+	return nil
+}
+
+// FilterSetRef points a UL/DL rule at its allow-list (audit C-4): entries
+// 0..N-1 of filter set ID in upf_filter_map. N 0 means no allow-list.
+type FilterSetRef struct {
+	ID, N uint32
+}
+
+// Filter is one allow-list entry (audit C-4) — see ebpf/xdp_upf_gtpu.c's
+// struct upf_filter. An invalid Remote matches any address; a port range
+// of 0-65535 matches any port. PeerTEID/PeerIP are the downlink GTP-U
+// target and are unused on uplink.
+type Filter struct {
+	Remote                     netip.Prefix
+	Protocol                   uint8
+	RemotePortLo, RemotePortHi uint16
+	LocalPortLo, LocalPortHi   uint16
+	Action                     uint8
+	CounterID                  uint32
+	PeerTEID                   uint32
+	PeerIP                     netip.Addr
+	// QER is the filter PDR's own QoS (audit M-15).
+	QER QER
+}
+
+// MaxFilters is the most allow-list entries one rule can have — the XDP
+// program's UPF_MAX_FILTERS.
+const MaxFilters = 32
+
+// filterValue converts f to the BPF map value.
+func filterValue(f Filter) XdpUpfGtpuUpfFilter {
+	v := XdpUpfGtpuUpfFilter{
+		Proto: f.Protocol, Action: f.Action,
+		RportLo: f.RemotePortLo, RportHi: f.RemotePortHi,
+		LportLo: f.LocalPortLo, LportHi: f.LocalPortHi,
+		CounterId: f.CounterID, TeidBe: hostU32ToBE(f.PeerTEID), PeerIp: ipToU32(f.PeerIP),
+		Qer: qerValue(f.QER),
+	}
+	if f.Remote.IsValid() {
+		a := f.Remote.Addr()
+		if a.Is4() {
+			v.Family = afInet
+			b := a.As4()
+			copy(v.Raddr[:], b[:])
+		} else {
+			v.Family = afInet6
+			v.Raddr = a.As16()
+		}
+		v.PrefixLen = uint8(f.Remote.Bits())
+	}
+	return v
+}
+
+// afInet/afInet6 are the XDP program's UPF_AF_INET/UPF_AF_INET6.
+const (
+	afInet  = 2
+	afInet6 = 10
+)
+
+// InstallFilter writes entry idx of filter set setID (audit C-4).
+func (d *XDPDataplane) InstallFilter(setID, idx uint32, f Filter) error {
+	if err := d.objs.UpfFilterMap.Put(XdpUpfGtpuUpfFilterKey{SetId: setID, Idx: idx}, filterValue(f)); err != nil {
+		return fmt.Errorf("bpf: upf_filter_map put set=%d idx=%d: %w", setID, idx, err)
+	}
+	return nil
+}
+
+// RemoveFilter deletes entry idx of filter set setID. Returns nil if not
+// present.
+func (d *XDPDataplane) RemoveFilter(setID, idx uint32) error {
+	err := d.objs.UpfFilterMap.Delete(XdpUpfGtpuUpfFilterKey{SetId: setID, Idx: idx})
+	if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+		return fmt.Errorf("bpf: upf_filter_map delete set=%d idx=%d: %w", setID, idx, err)
 	}
 	return nil
 }

@@ -272,8 +272,46 @@ func TestSessionEstablishment_WithQER_Success(t *testing.T) {
 	if !qer.HasMBR || qer.MBR.UL != 1000 || qer.MBR.DL != 2000 {
 		t.Errorf("qer.MBR = %+v HasMBR=%v, want {1000 2000} true", qer.MBR, qer.HasMBR)
 	}
-	if pdr1 := sess.PDRs[1]; pdr1.QERID != 7 {
-		t.Errorf("PDR 1 QERID = %d, want 7", pdr1.QERID)
+	if pdr1 := sess.PDRs[1]; len(pdr1.QERIDs) != 1 || pdr1.QERIDs[0] != 7 {
+		t.Errorf("PDR 1 QERIDs = %v, want [7]", pdr1.QERIDs)
+	}
+}
+
+// TestSessionEstablishment_PDRWithSeveralQERs (audit M-3): TS 29.244
+// Table 7.5.2.2-1, QER ID: "Several IEs within the same IE type may be
+// present to represent a list of QERs to be associated to the PDR" —
+// every one is kept, in order, and the stored snapshot does not share the
+// list with the server's own state.
+func TestSessionEstablishment_PDRWithSeveralQERs(t *testing.T) {
+	h := newHarness(t)
+	h.associate(t)
+
+	ueIP := netip.MustParseAddr("10.45.0.2")
+	sgwIP := netip.MustParseAddr("127.0.0.9")
+	pdrs := []*ie.IE{
+		ie.NewCreatePDR(ie.NewPDRID(1), ie.NewPrecedence(100),
+			ie.NewPDI(ie.NewSourceInterface(ie.InterfaceAccess), ie.NewFTEIDChoose()),
+			ie.NewOuterHeaderRemoval(ie.OHRDescGTPUUDPIPv4), ie.NewFARID(1), ie.NewQERID(7), ie.NewQERID(9)),
+		downlinkPDR(ueIP),
+	}
+	resp := establishWithQERs(t, h, 0xC0FFEF, pdrs,
+		[]*ie.IE{uplinkFAR(), downlinkFARWithOHC(0x11223344, sgwIP)},
+		[]*ie.IE{qerWithMBR(7, 1000, 2000), qerWithMBR(9, 500, 600)})
+	if cause, _ := resp.Cause.CauseValue(); cause != ie.CauseRequestAccepted {
+		t.Fatalf("cause = %d, want accepted", cause)
+	}
+	upFSEID, _ := resp.UPFSEID.FSEIDValue()
+	sess, ok := h.srv.Session(upFSEID.SEID)
+	if !ok {
+		t.Fatal("no session")
+	}
+	if got := sess.PDRs[1].QERIDs; len(got) != 2 || got[0] != 7 || got[1] != 9 {
+		t.Fatalf("PDR 1 QERIDs = %v, want [7 9]", got)
+	}
+	sess.PDRs[1].QERIDs[0] = 99
+	again, _ := h.srv.Session(upFSEID.SEID)
+	if again.PDRs[1].QERIDs[0] != 7 {
+		t.Fatal("Session() snapshot shares its QER ID list with the server")
 	}
 }
 
@@ -401,6 +439,15 @@ func TestSessionEstablishment_RejectsUnsupportedNetworkInstance(t *testing.T) {
 	}
 	if n := h.srv.SessionCount(); n != 0 {
 		t.Errorf("SessionCount() = %d, want 0 (rejected session must not be installed)", n)
+	}
+	// Table 7.5.3.1-1: Failed Rule ID C, "shall be included if the Cause IE
+	// indicates a rejection due to a rule creation or modification
+	// failure" — the FAR with the unsupported Network Instance.
+	if resp.FailedRuleID == nil {
+		t.Fatal("Cause 73 without the Failed Rule ID Table 7.5.3.1-1 requires")
+	}
+	if rt, id, err := resp.FailedRuleID.FailedRuleIDValue(); err != nil || rt != ie.RuleIDTypeFAR || id != 1 {
+		t.Fatalf("Failed Rule ID = type %d id %d err %v, want FAR 1", rt, id, err)
 	}
 }
 
@@ -922,6 +969,29 @@ func TestSessionDeletion_ReleasesUplinkTEIDForReuse(t *testing.T) {
 	}
 	_ = teid1
 	_ = lastTEID
+}
+
+// TestHasLocalTEID (audit C-5): the GTP-U endpoint's "does a context
+// exist" lookup follows the session's uplink TEID from establishment to
+// deletion.
+func TestHasLocalTEID(t *testing.T) {
+	h := newHarness(t)
+	h.associate(t)
+	resp := establish(t, h, 1, []*ie.IE{uplinkPDR()}, []*ie.IE{uplinkFAR()})
+	upFSEID, _ := resp.UPFSEID.FSEIDValue()
+	sess, _ := h.srv.Session(upFSEID.SEID)
+	teid := sess.PDRs[1].LocalTEID
+	if teid == 0 || !h.srv.HasLocalTEID(teid) {
+		t.Fatalf("HasLocalTEID(%#x) = false for an established session's uplink TEID", teid)
+	}
+	if h.srv.HasLocalTEID(teid + 1) {
+		t.Fatalf("HasLocalTEID(%#x) = true for a TEID no session uses", teid+1)
+	}
+	delRaw, _ := message.MarshalSessionDeletionRequest(h.client.AllocSeq(), upFSEID.SEID)
+	h.sendRaw(t, delRaw)
+	if h.srv.HasLocalTEID(teid) {
+		t.Fatalf("HasLocalTEID(%#x) = true after Session Deletion", teid)
+	}
 }
 
 // ── Heartbeat ─────────────────────────────────────────────────────────────

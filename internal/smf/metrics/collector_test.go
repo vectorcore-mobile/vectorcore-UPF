@@ -94,3 +94,40 @@ func TestCollector_PeerDown(t *testing.T) {
 		t.Fatalf("vectorcore_smf_sessions_active = %v, want 0", got)
 	}
 }
+
+// Audit M-1: per-session Secondary RAT octets, one series per RAT Type and
+// direction.
+func TestCollector_SecondaryRATUsage(t *testing.T) {
+	src := &fakeSessionSource{sessions: []*session.Session{{
+		IMSI: "001010000000001", APN: "internet", DefaultEBI: 5,
+		SecondaryRATUsage: []session.SecondaryRATUsage{{RATType: 0, UL: 300, DL: 4000}, {RATType: 1, UL: 1, DL: 2}},
+	}}}
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(smfmetrics.New(src, func() bool { return true }))
+	mfs, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]float64{}
+	for _, mf := range mfs {
+		if mf.GetName() != "vectorcore_smf_session_secondary_rat_octets" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			l := map[string]string{}
+			for _, p := range m.GetLabel() {
+				l[p.GetName()] = p.GetValue()
+			}
+			got[l["rat"]+"/"+l["direction"]] = m.GetGauge().GetValue()
+		}
+	}
+	want := map[string]float64{"nr/uplink": 300, "nr/downlink": 4000, "unlicensed/uplink": 1, "unlicensed/downlink": 2}
+	if len(got) != len(want) {
+		t.Fatalf("series %v, want %v", got, want)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Fatalf("series %v, want %v", got, want)
+		}
+	}
+}

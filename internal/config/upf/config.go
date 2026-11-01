@@ -28,28 +28,21 @@ type Config struct {
 	Enrichment EnrichmentConfig `yaml:"enrichment"`
 }
 
-// EnrichmentConfig configures Stage F Phase 14b's AF_XDP header-
-// enrichment runtime (internal/upf/enrichrunner). Enabled defaults to
-// false: no AF_XDP socket is opened and no veth re-injection interface is
-// touched unless an operator explicitly turns this on — matching this
-// project's other opt-in runtime components. AccessInterface/QueueID
-// identify where ebpf/xdp_upf_gtpu.c's ACTION_ENRICH redirects frames
-// (the RX side, upf_enrich_xsks_map); LoopbackVethLocal/LoopbackVethPeer
-// name a pre-provisioned veth pair (this component does not create or
-// tear down network topology itself, matching how this project's own
-// SGi/S5-U interfaces are pre-provisioned by deployment tooling, not
-// invented at runtime — see internal/dataplane/bpf's own interface
-// handling for the same convention) whose peer end must already have
-// this UPF's XDP program attached (so re-injected, already-enriched
-// frames get the exact same FIB/DSCP/counter treatment as any other
-// uplink flow — see struct upf_config's enrich_loopback_ifindex doc
-// comment in ebpf/xdp_upf_gtpu.c for why this is required, not optional).
+// EnrichmentConfig configures the header-enrichment runtime
+// (internal/upf/enrichrunner). Enabled defaults to false: nothing is
+// opened unless an operator explicitly turns this on — matching this
+// project's other opt-in runtime components. No interface, queue, or
+// veth pair is configured here — the transport redesign (see
+// docs/compliance/header-enrichment-ringbuf-live-frames.md, superseding
+// Stage F Phase 14b/14c's AF_XDP+veth mechanism) moves both legs of the
+// proxy round trip onto mechanisms that need no dedicated network
+// topology: BPF ring buffers (RX) and
+// BPF_PROG_RUN(BPF_F_TEST_XDP_LIVE_FRAMES) against the already-loaded XDP
+// program(s), re-injected via this UPF's existing S5/S8-U interface
+// (dataplane.s5u_ifname) rather than a separate enrichment-only
+// interface.
 type EnrichmentConfig struct {
-	Enabled           bool   `yaml:"enabled"`
-	AccessInterface   string `yaml:"access_interface"`
-	QueueID           int    `yaml:"queue_id"`
-	LoopbackVethLocal string `yaml:"loopback_veth_local"`
-	LoopbackVethPeer  string `yaml:"loopback_veth_peer"`
+	Enabled bool `yaml:"enabled"`
 }
 
 // ChargingConfig controls URR usage-report polling (Stage C Phase 10,
@@ -90,8 +83,13 @@ type DataplaneConfig struct {
 	// UnknownTEID is "punt" (XDP_PASS to the normal kernel stack, the
 	// default) or "drop" for an uplink G-PDU whose TEID has no installed
 	// rule.
-	UnknownTEID   string `yaml:"unknown_teid"`
-	MapMaxEntries int    `yaml:"map_max_entries"`
+	UnknownTEID string `yaml:"unknown_teid"`
+	// ErrorIndicationHoldoffSeconds is how long after start-up no GTP-U
+	// Error Indication is sent for a G-PDU with no context (audit H-1, TS
+	// 23.007 Rel-15 §17.1b.1: "a configurable period after an PGW-U
+	// restart"). 0 sends them from the start.
+	ErrorIndicationHoldoffSeconds int `yaml:"error_indication_holdoff_seconds"`
+	MapMaxEntries                 int `yaml:"map_max_entries"`
 	// AttachOnStart controls whether the UPF attaches the XDP program at
 	// startup. False lets the PFCP control plane run without a working
 	// dataplane — useful for environments that cannot load BPF programs
@@ -148,6 +146,23 @@ type PFCPConfig struct {
 	// to the SMF over PFCP. Also the S5/S8-U GTP-U address once Stage A
 	// Phase 4 exists.
 	NodeIP string `yaml:"node_ip"`
+	// Heartbeat drives this UPF's own Heartbeat Requests to each
+	// associated SMF (audit H-1, TS 23.007 Rel-15 §17.1A.3).
+	Heartbeat PFCPHeartbeatConfig `yaml:"heartbeat"`
+}
+
+// PFCPHeartbeatConfig: both values are implementation choices, not 3GPP
+// constants. TS 29.244 Rel-15 §6.2.2.2 makes Heartbeat Requests optional
+// ("may send"); TS 23.007 Rel-15 §17.1A.3 leaves the unreachability time
+// "preconfigured".
+type PFCPHeartbeatConfig struct {
+	// IntervalSeconds is the time between Heartbeat Requests to each
+	// associated SMF.
+	IntervalSeconds int `yaml:"interval_seconds"`
+	// CPUnreachableSeconds is how long an SMF may leave Heartbeat Requests
+	// unanswered before this UPF deletes its sessions and association
+	// (§17.1A.3: "not reachable for a preconfigured time").
+	CPUnreachableSeconds int `yaml:"cp_unreachable_seconds"`
 }
 
 type LoggingConfig struct {
@@ -184,13 +199,14 @@ func Load(path string) (*Config, error) {
 
 func Default() *Config {
 	return &Config{
-		PFCP: PFCPConfig{Listen: "0.0.0.0:8805"},
+		PFCP: PFCPConfig{Listen: "0.0.0.0:8805", Heartbeat: PFCPHeartbeatConfig{IntervalSeconds: 10, CPUnreachableSeconds: 60}},
 		Dataplane: DataplaneConfig{
-			DriverMode:    "xdp-generic",
-			UnknownTEID:   "punt",
-			MapMaxEntries: 65536,
-			AttachOnStart: true,
-			CleanupOnExit: true,
+			DriverMode:                    "xdp-generic",
+			UnknownTEID:                   "punt",
+			ErrorIndicationHoldoffSeconds: 60,
+			MapMaxEntries:                 65536,
+			AttachOnStart:                 true,
+			CleanupOnExit:                 true,
 		},
 		Logging:  LoggingConfig{Level: "info"},
 		API:      APIConfig{Listen: "0.0.0.0:8081"},
@@ -213,6 +229,15 @@ func (c *Config) validate() error {
 	if addr, err := netip.ParseAddr(c.PFCP.NodeIP); err != nil || !addr.Is4() {
 		return fmt.Errorf("pfcp.node_ip %q must be a valid IPv4 address", c.PFCP.NodeIP)
 	}
+	if c.PFCP.Heartbeat.IntervalSeconds <= 0 {
+		return fmt.Errorf("pfcp.heartbeat.interval_seconds must be positive")
+	}
+	if c.PFCP.Heartbeat.CPUnreachableSeconds < c.PFCP.Heartbeat.IntervalSeconds {
+		return fmt.Errorf("pfcp.heartbeat.cp_unreachable_seconds must be at least pfcp.heartbeat.interval_seconds")
+	}
+	if c.Dataplane.ErrorIndicationHoldoffSeconds < 0 {
+		return fmt.Errorf("dataplane.error_indication_holdoff_seconds must not be negative")
+	}
 	if c.API.Listen == "" {
 		return fmt.Errorf("api.listen must be set")
 	}
@@ -233,13 +258,8 @@ func (c *Config) validate() error {
 			return fmt.Errorf("dataplane.sgi_interfaces must have at least one entry when dataplane.attach_on_start is true")
 		}
 	}
-	if c.Enrichment.Enabled {
-		if c.Enrichment.AccessInterface == "" {
-			return fmt.Errorf("enrichment.access_interface must be set when enrichment.enabled is true")
-		}
-		if c.Enrichment.LoopbackVethLocal == "" || c.Enrichment.LoopbackVethPeer == "" {
-			return fmt.Errorf("enrichment.loopback_veth_local and enrichment.loopback_veth_peer must both be set when enrichment.enabled is true")
-		}
+	if c.Enrichment.Enabled && !c.Dataplane.AttachOnStart {
+		return fmt.Errorf("dataplane.attach_on_start must be true when enrichment.enabled is true — header enrichment re-injects through the loaded XDP program")
 	}
 	seenNI := make(map[string]struct{}, len(c.Dataplane.SGiInterfaces))
 	for _, s := range c.Dataplane.SGiInterfaces {
