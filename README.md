@@ -132,10 +132,3 @@ Config notes:
   per-session info, PFCP peer state, active PDRs/FARs, uplink/downlink
   packet and byte counters.
 
-## Documentation
-
-- `docs/vectorcore-upf-project.md` — architecture, current status, roadmap.
-- `docs/compliance/` — per-phase spec review and compliance audit records.
-- `docs/audit/` — project audits.
-- `docs/handoff/peer-project-issues.md` — known issues in peer projects.
-- `CLAUDE.md` — the mandatory spec-driven development process.
