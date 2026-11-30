@@ -1,6 +1,37 @@
 # VectorCore SMF/UPF
 
-A converged SMF/UPF: one control-plane process (**SMF**) and one user-plane
+
+> [!WARNING]
+> **Alpha software. Under active development.**
+> This code is not fully tested and is not expected to be fully functional yet.
+> Interfaces, configuration and behavior may change without notice.
+> Do not use it in production.
+## Project status
+
+This is **not yet a complete SMF/UPF**. Development is 4G-first:
+
+- **In progress:** the 4G/EPC side (PGW-C/PGW-U role over GTPv2-C (S5/S8,
+  S2b) and PFCP/Sx)
+- **Planned:** the 5G side (N4 toward the SMF role, then Nsmf/N1)
+
+Expect missing features, rough edges and breaking changes while the 4G
+path is being built out.
+
+## Testing and bug reports
+
+Feedback is very welcome. If you can test this against your own SGW, ePDG,
+TWAG or other core components, please open an issue with:
+
+- What you were testing and which peer equipment/software was used
+- Your configuration (with secrets removed)
+- Logs and, if possible, a pcap of the GTPv2-C/PFCP/GTP-U exchange
+- What you expected versus what happened
+
+Bug reports, interop results (including "it worked with X") and pull
+requests are all appreciated.
+
+
+## A converged SMF/UPF: one control-plane process (**SMF**) and one user-plane
 process (**UPF**) in a CUPS split (TS 23.214), joined by PFCP, with an
 XDP/eBPF fast path in the UPF. Rel-15 throughout.
 
